@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use walkdir::WalkDir;
-
 pub fn discover_simfiles(root: &Path) -> Result<Vec<PathBuf>, String> {
     if root.is_file() {
         if is_simfile_path(root) {
@@ -25,7 +23,7 @@ pub fn rel_path(root: &Path, path: &Path) -> String {
 }
 
 pub fn md5_hex(bytes: &[u8]) -> String {
-    format!("{:x}", md5::compute(bytes))
+    crate::md5::hex(bytes)
 }
 
 pub fn baseline_rel_for_md5(md5: &str) -> String {
@@ -34,14 +32,31 @@ pub fn baseline_rel_for_md5(md5: &str) -> String {
 }
 
 fn collect_simfile_paths(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_file() && is_simfile_path(path) {
-            out.push(path.to_path_buf());
+    files_matching(root, is_simfile_path)
+}
+
+pub(crate) fn files_matching(root: &Path, accept: fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut todo = vec![root.to_path_buf()];
+    let mut found = Vec::new();
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                todo.push(entry.path())
+            } else if kind.is_file() || kind.is_symlink() {
+                let path = entry.path();
+                if accept(&path) && (kind.is_file() || path.is_file()) {
+                    found.push(path);
+                }
+            }
         }
     }
-    out
+    found
 }
 
 fn pick_by_directory(paths: Vec<PathBuf>) -> Vec<PathBuf> {

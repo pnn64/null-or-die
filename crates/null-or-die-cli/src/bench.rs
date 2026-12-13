@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rssp::{AnalysisOptions, analyze};
-use serde::Serialize;
+use null_or_die_rssp::sync_options;
+use rssp::analyze;
 
 use crate::audio::decode_ogg_mono_like_python;
 use crate::bias::{BiasCfg, BiasRuntime, estimate_bias_reuse};
@@ -54,7 +54,7 @@ fn run_once(path: &Path, cfg: &BiasCfg) -> Result<RunSample, String> {
 
     let analyze_start = Instant::now();
     let ext = simfile_ext(path);
-    let summary = analyze(&simfile_bytes, &ext, &AnalysisOptions::default())
+    let summary = analyze(&simfile_bytes, &ext, &sync_options())
         .map_err(|e| format!("rssp analyze failed: {e}"))?;
     let analyze_parse = analyze_start.elapsed();
 
@@ -191,7 +191,7 @@ struct RunSample {
     decoded_audio_files: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct BenchReport {
     pub tool: String,
     pub version: String,
@@ -203,8 +203,20 @@ pub struct BenchReport {
     pub decoded_audio_files: usize,
     pub timings: TimingSummary,
 }
+crate::json::json_fields!(
+    BenchReport,
+    tool,
+    version,
+    mode,
+    simfile_path,
+    iterations,
+    warmup,
+    chart_count,
+    decoded_audio_files,
+    timings
+);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct TimingSummary {
     pub read_simfile_ms: PhaseStats,
     pub analyze_parse_ms: PhaseStats,
@@ -212,10 +224,19 @@ pub struct TimingSummary {
     pub bias_estimation_ms: PhaseStats,
     pub total_ms: PhaseStats,
 }
+crate::json::json_fields!(
+    TimingSummary,
+    read_simfile_ms,
+    analyze_parse_ms,
+    decode_audio_ms,
+    bias_estimation_ms,
+    total_ms
+);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PhaseStats {
     pub avg_ms: f64,
     pub min_ms: f64,
     pub max_ms: f64,
 }
+crate::json::json_fields!(PhaseStats, avg_ms, min_ms, max_ms);

@@ -3,5 +3,6 @@ name = "null-or-die-audio"
 version.workspace = true
 edition = "2024"
 
-[dependencies]
-symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis"] }
+[[bench]]
+name = "decode_perf"
+harness = false

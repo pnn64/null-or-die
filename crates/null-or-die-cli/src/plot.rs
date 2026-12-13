@@ -3,8 +3,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-use png::{BitDepth, ColorType, Encoder};
-use serde_json::Value;
+use crate::json::Value;
 
 use crate::bias::{BiasPlotData, GraphOrientation};
 use crate::cli::PlotCmd;
@@ -16,7 +15,7 @@ pub fn run(args: &PlotCmd) -> Result<PlotReport, String> {
     }
     let text = fs::read_to_string(&args.input_json)
         .map_err(|e| format!("read {} failed: {e}", args.input_json.display()))?;
-    let value: Value = serde_json::from_str(&text)
+    let value: Value = crate::json::parse(text.as_bytes())
         .map_err(|e| format!("parse {} failed: {e}", args.input_json.display()))?;
     let mut biases = Vec::new();
     collect_biases(&value, &mut biases);
@@ -46,11 +45,17 @@ fn collect_biases(value: &Value, out: &mut Vec<f64>) {
     match value {
         Value::Object(map) => {
             for key in ["bias_ms", "bias_result", "bias"] {
-                if let Some(v) = map.get(key).and_then(parse_bias) {
+                if let Some(v) = map
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v)
+                    .and_then(parse_bias)
+                {
                     out.push(v);
                 }
             }
-            for v in map.values() {
+            for (_, v) in map {
                 collect_biases(v, out);
             }
         }
@@ -492,14 +497,6 @@ fn viridis(t: f64) -> [u8; 3] {
 
 fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     let file = File::create(path).map_err(|e| format!("create {} failed: {e}", path.display()))?;
-    let writer = BufWriter::new(file);
-    let mut encoder = Encoder::new(writer, width, height);
-    encoder.set_color(ColorType::Rgba);
-    encoder.set_depth(BitDepth::Eight);
-    let mut png_writer = encoder
-        .write_header()
-        .map_err(|e| format!("png header {} failed: {e}", path.display()))?;
-    png_writer
-        .write_image_data(rgba)
+    crate::png::write(BufWriter::new(file), width, height, rgba)
         .map_err(|e| format!("png write {} failed: {e}", path.display()))
 }

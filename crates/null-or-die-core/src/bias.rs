@@ -1,11 +1,8 @@
-use rustfft::num_complex::Complex;
-use rustfft::{Fft, FftPlanner};
-use serde::Serialize;
-use std::sync::Arc;
+use crate::fft::Spectrum;
 
 use crate::model::{BiasKernel, KernelTarget};
 
-const EPS: f64 = 1e-9;
+pub(super) const EPS: f64 = 1e-9;
 const FREQ_EMPHASIS: f64 = 3000.0;
 const NEARNESS_SCALAR: f64 = 10.0;
 const NEARNESS_OFFSET: f64 = 0.5;
@@ -116,7 +113,7 @@ pub enum BiasStreamEvent {
     Done(BiasEstimate),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct BiasTrace {
     pub setup: BiasTraceSetup,
     pub skip_counts: BiasTraceSkips,
@@ -127,7 +124,7 @@ pub struct BiasTrace {
     pub result: BiasTraceResult,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct BiasTraceSetup {
     pub sample_rate_hz: u32,
     pub samples: usize,
@@ -142,7 +139,7 @@ pub struct BiasTraceSetup {
     pub min_sep_sec: f64,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct BiasTraceSkips {
     pub too_early: usize,
     pub too_late: usize,
@@ -150,7 +147,7 @@ pub struct BiasTraceSkips {
     pub short_window: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct BiasTraceLoop {
     pub beats_scanned: usize,
     pub beats_used: usize,
@@ -160,7 +157,7 @@ pub struct BiasTraceLoop {
     pub last_beat_time_s: f64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct BiasTraceBeat {
     pub beat_index: usize,
     pub beat_time_s: f64,
@@ -176,7 +173,7 @@ pub struct BiasTraceBeat {
     pub digest_peak_ms: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct BiasTraceConv {
     pub edge_discard: usize,
     pub clip_min: f64,
@@ -186,7 +183,7 @@ pub struct BiasTraceConv {
     pub top_peaks: Vec<BiasTracePeak>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct BiasTracePeak {
     pub clip_index: usize,
     pub full_index: usize,
@@ -194,7 +191,7 @@ pub struct BiasTracePeak {
     pub value: f64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct BiasTraceResult {
     pub bias_ms: f64,
     pub confidence: f64,
@@ -536,6 +533,7 @@ where
         setup,
         use_full_spectrogram,
         &window_stats.windows,
+        want_plot || cfg.kernel_target == KernelTarget::Accumulator,
         sp,
         collector.as_mut(),
         stream.as_deref_mut(),
@@ -729,7 +727,11 @@ where
     let audio_duration_sec =
         ((audio_len as f64 / f64::from(sample_rate_hz)) * 1000.0).floor() * 1e-3;
     let min_sep_sec = cfg.fingerprint_ms * 1e-3;
-    let mut out = BeatWindows::default();
+    // Reserve for a typical two beats per second, including the endpoints.
+    let mut out = BeatWindows {
+        windows: Vec::with_capacity(((audio_duration_sec * 2.0) as usize).min(199998) + 2),
+        ..Default::default()
+    };
     let mut t_last = f64::NEG_INFINITY;
     let mut beat = 0usize;
     while beat < 200_000 {
@@ -783,23 +785,16 @@ fn beat_time_to_window_taps(beat_index: usize, beat_time: f64, setup: Setup) -> 
 }
 
 struct SpectrogramCtx {
-    fft: Arc<dyn Fft<f64>>,
+    fft: Spectrum,
     window: Vec<f64>,
-    buf: Vec<Complex<f64>>,
-    scratch: Vec<Complex<f64>>,
     out: Vec<f64>,
 }
 
 impl SpectrogramCtx {
     fn new(nperseg: usize) -> Self {
-        let mut planner = FftPlanner::<f64>::new();
-        let fft = planner.plan_fft_forward(nperseg);
-        let scratch_len = fft.get_inplace_scratch_len();
         Self {
-            fft,
+            fft: Spectrum::new(nperseg),
             window: hann_periodic(nperseg),
-            buf: vec![Complex::new(0.0, 0.0); nperseg],
-            scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             out: Vec::new(),
         }
     }
@@ -811,6 +806,7 @@ fn build_fingerprints(
     setup: Setup,
     use_full_spectrogram: bool,
     windows: &[BeatWindow],
+    keep_accumulator: bool,
     sp: &mut SpectrogramCtx,
     trace: Option<&mut TraceCollector>,
     stream: Option<&mut StreamSink<'_>>,
@@ -821,6 +817,7 @@ fn build_fingerprints(
             sample_rate_hz,
             setup,
             windows,
+            keep_accumulator,
             sp,
             trace,
             stream,
@@ -831,6 +828,7 @@ fn build_fingerprints(
             sample_rate_hz,
             setup,
             windows,
+            keep_accumulator,
             sp,
             trace,
             stream,
@@ -861,6 +859,7 @@ fn build_fingerprints_full(
     sample_rate_hz: u32,
     setup: Setup,
     windows: &[BeatWindow],
+    keep_accumulator: bool,
     sp: &mut SpectrogramCtx,
     mut trace: Option<&mut TraceCollector>,
     mut stream: Option<&mut StreamSink<'_>>,
@@ -872,12 +871,20 @@ fn build_fingerprints_full(
     else {
         return Err("audio too short for full spectrogram".to_string());
     };
-    let mut acc = vec![0.0; rows * cols];
+    let mut acc = if keep_accumulator {
+        vec![0.0; rows * cols]
+    } else {
+        Vec::new()
+    };
     let mut digest = Vec::with_capacity(windows.len() * cols);
     let weights = frequency_weights(sample_rate_hz, setup.nperseg, rows);
     let mut digest_row = vec![0.0; cols];
     let mut beats = 0usize;
-    let fp_times_ms = fingerprint_times_ms(cols, setup.actual_step_sec);
+    let fp_times_ms = if trace.is_some() {
+        fingerprint_times_ms(cols, setup.actual_step_sec)
+    } else {
+        Vec::new()
+    };
     for w in windows {
         if !window_matches_legacy_rules(audio_mono.len(), setup, w.t_s, w.t_f, cols, full_cols) {
             continue;
@@ -926,18 +933,27 @@ fn build_fingerprints_legacy(
     sample_rate_hz: u32,
     setup: Setup,
     windows: &[BeatWindow],
+    keep_accumulator: bool,
     sp: &mut SpectrogramCtx,
     mut trace: Option<&mut TraceCollector>,
     mut stream: Option<&mut StreamSink<'_>>,
 ) -> Result<(Vec<f64>, Vec<f64>, usize), String> {
     let rows = setup.n_freq_taps;
     let cols = setup.fp_size;
-    let mut acc = vec![0.0; rows * cols];
+    let mut acc = if keep_accumulator {
+        vec![0.0; rows * cols]
+    } else {
+        Vec::new()
+    };
     let mut digest = Vec::with_capacity(windows.len() * cols);
     let weights = frequency_weights(sample_rate_hz, setup.nperseg, rows);
     let mut digest_row = vec![0.0; cols];
     let mut beats = 0usize;
-    let fp_times_ms = fingerprint_times_ms(cols, setup.actual_step_sec);
+    let fp_times_ms = if trace.is_some() {
+        fingerprint_times_ms(cols, setup.actual_step_sec)
+    } else {
+        Vec::new()
+    };
     for w in windows {
         let sample_s = w.t_s.saturating_mul(setup.nstep);
         let sample_f = (w.t_f.saturating_mul(setup.nstep) + setup.nperseg.saturating_sub(1))
@@ -945,14 +961,8 @@ fn build_fingerprints_legacy(
         if sample_f <= sample_s + setup.nperseg {
             continue;
         }
-        if !spectrogram_log_into(
-            &audio_mono[sample_s..sample_f],
-            setup.nperseg,
-            setup.nstep,
-            rows,
-            cols,
-            sp,
-        ) {
+        let samples = &audio_mono[sample_s..sample_f];
+        if 1 + (samples.len() - setup.nperseg) / setup.nstep != cols {
             continue;
         }
         let mut freq_delta = stream.as_ref().and_then(|s| {
@@ -960,18 +970,24 @@ fn build_fingerprints_legacy(
                 .emit_freq_delta
                 .then(|| vec![0.0; rows.saturating_mul(cols)])
         });
-        digest_row.fill(0.0);
-        apply_window_weighting(
-            &sp.out,
-            &weights,
-            rows,
-            cols,
-            cols,
-            0,
-            &mut acc,
-            &mut digest_row,
-            freq_delta.as_deref_mut(),
-        );
+        if acc.is_empty() && freq_delta.is_none() {
+            sp.fft
+                .digest(samples, &sp.window, setup.nstep, &weights, &mut digest_row);
+        } else {
+            spectrogram_log_full_into(samples, setup.nperseg, setup.nstep, rows, sp);
+            digest_row.fill(0.0);
+            apply_window_weighting(
+                &sp.out,
+                &weights,
+                rows,
+                cols,
+                cols,
+                0,
+                &mut acc,
+                &mut digest_row,
+                freq_delta.as_deref_mut(),
+            );
+        }
         if let Some(rec) = trace.as_mut() {
             rec.push_beat(beat_trace(w, &digest_row, &fp_times_ms));
         }
@@ -1008,52 +1024,9 @@ fn spectrogram_log_full_into(
     if sp.out.len() != rows * cols {
         sp.out.resize(rows * cols, 0.0);
     }
-    for c in 0..cols {
-        let base = c * nstep;
-        for i in 0..nperseg {
-            sp.buf[i].re = f64::from(samples[base + i]) * sp.window[i];
-            sp.buf[i].im = 0.0;
-        }
-        sp.fft.process_with_scratch(&mut sp.buf, &mut sp.scratch);
-        for r in 0..rows {
-            let v = sp.buf[r];
-            sp.out[r * cols + c] = (v.re.mul_add(v.re, v.im * v.im) + EPS).log2();
-        }
-    }
+    sp.fft
+        .compute(samples, &sp.window, nstep, cols, &mut sp.out);
     Some(cols)
-}
-
-fn spectrogram_log_into(
-    samples: &[f32],
-    nperseg: usize,
-    nstep: usize,
-    rows: usize,
-    expected_cols: usize,
-    sp: &mut SpectrogramCtx,
-) -> bool {
-    if samples.len() < nperseg {
-        return false;
-    }
-    let cols = 1 + (samples.len() - nperseg) / nstep;
-    if cols != expected_cols {
-        return false;
-    }
-    if sp.out.len() != rows * cols {
-        sp.out.resize(rows * cols, 0.0);
-    }
-    for c in 0..cols {
-        let base = c * nstep;
-        for i in 0..nperseg {
-            sp.buf[i].re = f64::from(samples[base + i]) * sp.window[i];
-            sp.buf[i].im = 0.0;
-        }
-        sp.fft.process_with_scratch(&mut sp.buf, &mut sp.scratch);
-        for r in 0..rows {
-            let v = sp.buf[r];
-            sp.out[r * cols + c] = (v.re.mul_add(v.re, v.im * v.im) + EPS).log2();
-        }
-    }
-    true
 }
 
 fn window_matches_legacy_rules(
@@ -1085,13 +1058,25 @@ fn apply_window_weighting(
     digest_row: &mut [f64],
     mut beat_delta: Option<&mut [f64]>,
 ) {
+    // Digest-only analysis never consumes the frequency matrix. Accumulate
+    // in the same row order, vectorizing across independent time columns.
+    if acc.is_empty() && beat_delta.is_none() {
+        for (&weight, src) in weights.iter().zip(full_log_spec.chunks_exact(full_cols)) {
+            for (dst, &v) in digest_row.iter_mut().zip(&src[start_col..start_col + cols]) {
+                *dst += v * weight;
+            }
+        }
+        return;
+    }
     for r in 0..rows {
         let w = weights[r];
         let src_off = r * full_cols + start_col;
         let dst_off = r * cols;
         for c in 0..cols {
             let v = full_log_spec[src_off + c] * w;
-            acc[dst_off + c] += v;
+            if !acc.is_empty() {
+                acc[dst_off + c] += v;
+            }
             digest_row[c] += v;
             if let Some(delta) = beat_delta.as_deref_mut() {
                 delta[dst_off + c] = v;
@@ -1227,15 +1212,17 @@ fn estimate_from_convolution(
     }
     let clip = &post_kernel_flat[edge_discard..post_kernel_flat.len() - edge_discard];
     let v_clip = normalize_0_1(clip);
-    let v20 = percentile(&v_clip, 20.0);
-    let v80 = percentile(&v_clip, 80.0);
+    let mut sorted = v_clip.clone();
+    sorted.sort_unstable_by(f64::total_cmp);
+    let v20 = percentile_sorted(&sorted, 20.0);
+    let v80 = percentile_sorted(&sorted, 80.0);
     let conv_quint = v80 - v20;
     let i_max = stabilized_peak_index(clip, argmax(clip), conv_quint);
     let times_ms = fingerprint_times_ms(post_kernel_flat.len(), actual_step_sec);
     let bias_ms = times_ms[i_max + edge_discard] + magic_offset_ms;
     let t_clip = &times_ms[edge_discard..post_kernel_flat.len() - edge_discard];
     let v_std = stdev_population(&v_clip);
-    let v_median = percentile(&v_clip, 50.0);
+    let v_median = percentile_sorted(&sorted, 50.0);
     let v_max = v_clip[i_max];
     let t_peak = t_clip[i_max];
 
@@ -1394,12 +1381,16 @@ fn normalize_0_1(values: &[f64]) -> Vec<f64> {
     }
 }
 
+#[cfg(test)]
 fn percentile(values: &[f64], p: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
     let mut s = values.to_vec();
     s.sort_by(f64::total_cmp);
+    percentile_sorted(&s, p)
+}
+fn percentile_sorted(s: &[f64], p: f64) -> f64 {
     if s.len() == 1 {
         return s[0];
     }
@@ -1603,6 +1594,7 @@ mod tests {
             sample_rate,
             setup,
             &windows,
+            true,
             &mut sp_full,
             None,
             None,
@@ -1613,6 +1605,7 @@ mod tests {
             sample_rate,
             setup,
             &windows,
+            true,
             &mut sp_legacy,
             None,
             None,

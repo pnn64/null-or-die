@@ -3,16 +3,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
-use symphonia::core::codecs::audio::{
-    AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_VORBIS,
-};
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::Duration;
-
+mod ogg;
+mod vorbis;
 const PCM_INV_SCALE: f32 = 1.0 / 32768.0;
 const OGG_PAGE_HEADER_LEN: usize = 27;
 const LEGACY_GRANULE_PROBE_LEN: usize = 64 * 1024;
@@ -42,60 +34,20 @@ fn decoder_pref() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-struct OggReader {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
-    track_id: u32,
-    sample_rate_hz: u32,
-    channels: usize,
-}
-
-fn open_ogg(path: &Path) -> Result<OggReader, String> {
-    let file = File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
-    let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let mut hint = Hint::new();
-    hint.with_extension("ogg");
-    let format = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            stream,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|e| format!("ogg header parse {} failed: {e}", path.display()))?;
-    let (track, params) = format
-        .tracks()
-        .iter()
-        .find_map(|track| {
-            let params = track.codec_params.as_ref()?.audio()?;
-            (params.codec == CODEC_ID_VORBIS).then_some((track, params))
-        })
-        .ok_or_else(|| format!("ogg {} has no Vorbis track", path.display()))?;
-    let track_id = track.id;
-    let channels = params
-        .channels
-        .as_ref()
-        .map_or(0, |channels| channels.count());
-    if channels == 0 {
-        return Err(format!("ogg {} has unknown channel layout", path.display()));
-    }
-    let sample_rate_hz = params
-        .sample_rate
-        .ok_or_else(|| format!("ogg {} has unknown sample rate", path.display()))?;
-    let decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(params, &AudioDecoderOptions::default())
-        .map_err(|e| format!("create Vorbis decoder for {} failed: {e}", path.display()))?;
-    Ok(OggReader {
-        format,
-        decoder,
-        track_id,
-        sample_rate_hz,
-        channels,
-    })
-}
-
 fn decode_ogg_ffmpeg(path: &Path) -> Result<OggDecode, String> {
-    let reader = open_ogg(path)?;
+    let mut file = File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let mut data = Vec::with_capacity(LEGACY_GRANULE_PROBE_LEN);
+    (&mut file)
+        .take(LEGACY_GRANULE_PROBE_LEN as u64)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("ogg header parse {} failed: {e}", path.display()))?;
+    let reader = ogg::header(&data, path).or_else(|e| {
+        if data.len() < LEGACY_GRANULE_PROBE_LEN {
+            return Err(e);
+        }
+        file.read_to_end(&mut data).map_err(|_| e)?;
+        ogg::header(&data, path)
+    })?;
     let output = Command::new("ffmpeg")
         .arg("-v")
         .arg("error")
@@ -119,49 +71,15 @@ fn decode_ogg_ffmpeg(path: &Path) -> Result<OggDecode, String> {
         ));
     }
     Ok(OggDecode {
-        sample_rate_hz: reader.sample_rate_hz,
-        mono: mono_from_interleaved_pcm_i16(&output.stdout, reader.channels),
+        sample_rate_hz: reader.sample_rate,
+        mono: mono_from_interleaved_pcm_i16(&output.stdout, usize::from(reader.n_channels)),
     })
 }
 
 fn decode_ogg_symphonia(path: &Path) -> Result<OggDecode, String> {
-    let legacy_missing_granules = has_legacy_missing_granules_in_prefix(path)
-        .map_err(|e| format!("read ogg {} failed: {e}", path.display()))?;
-    let mut reader = open_ogg(path)?;
-    let mut pcm = Vec::new();
-    let mut mono = Vec::new();
-    loop {
-        let mut packet = match reader.format.next_packet() {
-            Ok(Some(packet)) => packet,
-            Ok(None) | Err(SymphoniaError::ResetRequired) => break,
-            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                break;
-            }
-            Err(e) => return Err(format!("ogg read {} failed: {e}", path.display())),
-        };
-        if packet.track_id != reader.track_id {
-            continue;
-        }
-        // Match deadsync's handling of old encoders that omit granules on
-        // completed audio pages: Symphonia otherwise trims valid PCM away.
-        if legacy_missing_granules
-            && packet.dur == Duration::ZERO
-            && packet.trim_end > Duration::ZERO
-        {
-            packet.dur = packet.trim_end;
-            packet.trim_end = Duration::ZERO;
-        }
-        let audio = match reader.decoder.decode(&packet) {
-            Ok(audio) => audio,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(e) => return Err(format!("ogg decode {} failed: {e}", path.display())),
-        };
-        if audio.frames() == 0 {
-            continue;
-        }
-        audio.copy_to_vec_interleaved::<i16>(&mut pcm);
-        append_python_mono_like(&pcm, reader.channels, &mut mono);
-    }
+    let data =
+        std::fs::read(path).map_err(|e| format!("read ogg {} failed: {e}", path.display()))?;
+    let (reader, mono) = ogg::decode(&data, path)?;
     if mono.is_empty() {
         return Err(format!(
             "ogg {} contained no decodable audio frames",
@@ -169,47 +87,52 @@ fn decode_ogg_symphonia(path: &Path) -> Result<OggDecode, String> {
         ));
     }
     Ok(OggDecode {
-        sample_rate_hz: reader.sample_rate_hz,
+        sample_rate_hz: reader.sample_rate,
         mono,
     })
 }
 
 // Keep this bounded, as in deadsync: affected legacy encoders expose the
 // missing-granule layout near the start of the stream.
+#[cfg(test)]
 fn has_legacy_missing_granules_in_prefix(path: &Path) -> std::io::Result<bool> {
     let mut prefix = Vec::with_capacity(LEGACY_GRANULE_PROBE_LEN);
     File::open(path)?
         .take(LEGACY_GRANULE_PROBE_LEN as u64)
         .read_to_end(&mut prefix)?;
+    Ok(legacy_granules(&prefix))
+}
+fn legacy_granules(prefix: &[u8]) -> bool {
+    let prefix = &prefix[..prefix.len().min(LEGACY_GRANULE_PROBE_LEN)];
     let mut page_start = 0_usize;
     loop {
         let Some(header_end) = page_start.checked_add(OGG_PAGE_HEADER_LEN) else {
-            return Ok(false);
+            return false;
         };
         let Some(header) = prefix.get(page_start..header_end) else {
-            return Ok(false);
+            return false;
         };
         if &header[..4] != b"OggS" || header[4] != 0 {
-            return Ok(false);
+            return false;
         }
         let segment_count = usize::from(header[26]);
         let Some(segment_end) = header_end.checked_add(segment_count) else {
-            return Ok(false);
+            return false;
         };
         let Some(segments) = prefix.get(header_end..segment_end) else {
-            return Ok(false);
+            return false;
         };
         if header[6..14].iter().all(|&byte| byte == u8::MAX)
             && segments.iter().any(|&length| length < u8::MAX)
         {
-            return Ok(true);
+            return true;
         }
         let body_len = segments.iter().map(|&length| usize::from(length)).sum();
         let Some(next_page) = segment_end.checked_add(body_len) else {
-            return Ok(false);
+            return false;
         };
         if next_page > prefix.len() {
-            return Ok(false);
+            return false;
         }
         page_start = next_page;
     }
@@ -245,6 +168,7 @@ fn mono_from_interleaved_pcm_i16(bytes: &[u8], channels: usize) -> Vec<f32> {
     out
 }
 
+#[cfg(test)]
 fn append_python_mono_like(packet: &[i16], channels: usize, out: &mut Vec<f32>) {
     if channels == 2 {
         out.extend(
@@ -270,9 +194,6 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use symphonia::core::checksum::Crc32;
-    use symphonia::core::io::Monitor;
-
     static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
     struct TempOgg(PathBuf);
@@ -349,9 +270,8 @@ mod tests {
                 assert_eq!(bytes[offset + 5] & 4, 0, "modify a non-final audio page");
                 bytes[offset + 6..offset + 14].fill(u8::MAX);
                 bytes[offset + 22..offset + 26].fill(0);
-                let mut crc = Crc32::new(0);
-                crc.process_buf_bytes(&bytes[offset..page_end]);
-                bytes[offset + 22..offset + 26].copy_from_slice(&crc.crc().to_le_bytes());
+                let crc = super::ogg::checksum(&bytes[offset..page_end]);
+                bytes[offset + 22..offset + 26].copy_from_slice(&crc.to_le_bytes());
                 modified = true;
             }
             offset = page_end;
@@ -368,6 +288,21 @@ mod tests {
             pcm_hash(&actual.mono[..expected.mono.len()]),
             pcm_hash(&expected.mono)
         );
+    }
+
+    #[test]
+    fn backwards_final_granule_only_trims_the_last_page() {
+        let mut bytes = fs::read(fixture_path("stereo.ogg")).unwrap();
+        let last = bytes.windows(4).rposition(|w| w == b"OggS").unwrap();
+        let expected = super::ogg::decode(&bytes[..last], Path::new("prefix"))
+            .unwrap()
+            .1;
+        assert!(!expected.is_empty());
+        bytes[last + 6..last + 14].fill(0);
+        let crc = super::ogg::checksum(&bytes[last..]);
+        bytes[last + 22..last + 26].copy_from_slice(&crc.to_le_bytes());
+        let actual = super::ogg::decode(&bytes, Path::new("complete")).unwrap().1;
+        assert_eq!(actual, expected);
     }
 
     #[test]

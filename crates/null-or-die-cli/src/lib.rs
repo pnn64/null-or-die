@@ -3,14 +3,16 @@ mod bench;
 mod cli;
 mod fs_scan;
 mod harness;
+mod json;
+mod md5;
 mod model;
 mod parity;
 mod plot;
+mod png;
+mod zstd;
 
 use std::fs;
 use std::path::Path;
-
-use serde::Serialize;
 
 pub const TOOL_NAME: &str = "null-or-die";
 
@@ -68,9 +70,8 @@ pub fn run() -> Result<(), String> {
     }
 }
 
-fn write_json<T: Serialize>(value: &T, out_path: Option<&Path>) -> Result<(), String> {
-    let json =
-        serde_json::to_string_pretty(value).map_err(|e| format!("serialize json failed: {e}"))?;
+fn write_json<T: json::Encode>(value: &T, out_path: Option<&Path>) -> Result<(), String> {
+    let json = json::pretty(value);
     if let Some(path) = out_path {
         fs::write(path, json).map_err(|e| format!("write {} failed: {e}", path.display()))
     } else {

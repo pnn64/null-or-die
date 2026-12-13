@@ -9,7 +9,10 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.3"
+version = "0.2.0"
+
+[workspace.dependencies]
+rssp = { git = "https://github.com/pnn64/rssp", rev = "af595d59d5db7011edaecfa27ed448c9ecfe7916" }
 
 [profile.release]
 lto = "fat"

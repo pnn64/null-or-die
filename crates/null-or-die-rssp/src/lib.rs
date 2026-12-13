@@ -285,8 +285,7 @@ fn read_summary(simfile_path: &Path) -> Result<rssp::SimfileSummary, String> {
     let bytes = fs::read(simfile_path)
         .map_err(|e| format!("read {} failed: {e}", simfile_path.display()))?;
     let ext = simfile_ext(simfile_path);
-    analyze(&bytes, &ext, &AnalysisOptions::default())
-        .map_err(|e| format!("rssp analyze failed: {e}"))
+    analyze(&bytes, &ext, &sync_options()).map_err(|e| format!("rssp analyze failed: {e}"))
 }
 
 fn load_audio_for_summary(
@@ -326,4 +325,14 @@ fn simfile_ext(path: &Path) -> String {
     path.extension()
         .and_then(|s| s.to_str())
         .map_or_else(String::new, |s| s.to_ascii_lowercase())
+}
+
+/// Analysis only consumes metadata and timing. Skip pattern recognition
+/// and step parity, which do not affect those fields.
+pub fn sync_options() -> AnalysisOptions {
+    AnalysisOptions {
+        compute_tech_counts: false,
+        compute_pattern_counts: false,
+        ..AnalysisOptions::default()
+    }
 }

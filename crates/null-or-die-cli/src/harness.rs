@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use crate::json::Value;
 
 use crate::cli::HarnessCmd;
 use crate::fs_scan::{baseline_rel_for_md5, discover_simfiles, md5_hex, rel_path};
@@ -290,10 +290,7 @@ fn run_one(
             return case_error(simfile_rel, simfile_md5, baseline_rel, err.to_string());
         }
     }
-    let compressed = match zstd::stream::encode_all(&canonical[..], args.zstd_level) {
-        Ok(data) => data,
-        Err(err) => return case_error(simfile_rel, simfile_md5, baseline_rel, err.to_string()),
-    };
+    let compressed = crate::zstd::encode(&canonical, args.zstd_level);
     match fs::write(&baseline_path, compressed) {
         Ok(()) => HarnessCase {
             simfile_rel,
@@ -395,9 +392,11 @@ fn run_python(
 }
 
 fn canonical_json(raw: Vec<u8>) -> Result<Vec<u8>, String> {
-    let value: Value = serde_json::from_slice(&raw)
-        .map_err(|e| format!("python output is not valid JSON: {e}"))?;
-    let mut out = serde_json::to_vec(&value).map_err(|e| format!("canonical json failed: {e}"))?;
+    let value: Value =
+        crate::json::parse(&raw).map_err(|e| format!("python output is not valid JSON: {e}"))?;
+    let mut out = String::with_capacity(raw.len() + 1);
+    value.compact(&mut out);
+    let mut out = out.into_bytes();
     out.push(b'\n');
     Ok(out)
 }

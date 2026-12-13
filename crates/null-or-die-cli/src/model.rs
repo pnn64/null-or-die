@@ -1,8 +1,6 @@
-use serde::{Deserialize, Serialize};
-
 pub use null_or_die_core::{BiasKernel, KernelTarget};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct AnalyzeParams {
     pub root_path: String,
     pub report_path: String,
@@ -19,8 +17,25 @@ pub struct AnalyzeParams {
     pub full_spectrogram: bool,
     pub to_paradigm: Option<String>,
 }
+crate::json::json_fields!(
+    AnalyzeParams,
+    root_path,
+    report_path,
+    consider_null,
+    consider_p9ms,
+    tolerance,
+    confidence_limit,
+    fingerprint_ms,
+    window_ms,
+    step_ms,
+    magic_offset_ms,
+    kernel_target,
+    kernel_type,
+    full_spectrogram,
+    to_paradigm
+);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ChartScan {
     pub chart_index: usize,
     pub steps_type: String,
@@ -37,8 +52,25 @@ pub struct ChartScan {
     pub conv_stdev: Option<f64>,
     pub paradigm: Option<String>,
 }
+crate::json::json_fields!(
+    ChartScan,
+    chart_index,
+    steps_type,
+    difficulty,
+    description,
+    music_tag,
+    slot_null,
+    slot_p9ms,
+    chart_has_own_timing,
+    status,
+    bias_ms,
+    confidence,
+    conv_quint,
+    conv_stdev,
+    paradigm
+);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SimfileScan {
     pub simfile_path: String,
     pub simfile_rel: String,
@@ -53,8 +85,23 @@ pub struct SimfileScan {
     pub music_tag: Option<String>,
     pub charts: Vec<ChartScan>,
 }
+crate::json::json_fields!(
+    SimfileScan,
+    simfile_path,
+    simfile_rel,
+    simfile_md5,
+    extension,
+    status,
+    error,
+    title,
+    subtitle,
+    artist,
+    offset_seconds,
+    music_tag,
+    charts
+);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct AnalyzeReport {
     pub tool: String,
     pub version: String,
@@ -63,8 +110,17 @@ pub struct AnalyzeReport {
     pub simfile_count: usize,
     pub simfiles: Vec<SimfileScan>,
 }
+crate::json::json_fields!(
+    AnalyzeReport,
+    tool,
+    version,
+    mode,
+    params,
+    simfile_count,
+    simfiles
+);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ParityCase {
     pub simfile_rel: String,
     pub simfile_md5: String,
@@ -72,8 +128,16 @@ pub struct ParityCase {
     pub status: String,
     pub error: Option<String>,
 }
+crate::json::json_fields!(
+    ParityCase,
+    simfile_rel,
+    simfile_md5,
+    baseline_rel,
+    status,
+    error
+);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ParityReport {
     pub tool: String,
     pub version: String,
@@ -88,8 +152,23 @@ pub struct ParityReport {
     pub read_errors: usize,
     pub cases: Vec<ParityCase>,
 }
+crate::json::json_fields!(
+    ParityReport,
+    tool,
+    version,
+    mode,
+    root_path,
+    baseline_path,
+    total_simfiles,
+    matched,
+    mismatched,
+    missing_baseline,
+    invalid_baseline,
+    read_errors,
+    cases
+);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct HarnessCase {
     pub simfile_rel: String,
     pub simfile_md5: String,
@@ -97,8 +176,16 @@ pub struct HarnessCase {
     pub status: String,
     pub error: Option<String>,
 }
+crate::json::json_fields!(
+    HarnessCase,
+    simfile_rel,
+    simfile_md5,
+    baseline_rel,
+    status,
+    error
+);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct HarnessReport {
     pub tool: String,
     pub version: String,
@@ -114,8 +201,24 @@ pub struct HarnessReport {
     pub failed: usize,
     pub cases: Vec<HarnessCase>,
 }
+crate::json::json_fields!(
+    HarnessReport,
+    tool,
+    version,
+    mode,
+    root_path,
+    baseline_path,
+    python_bin,
+    source_root,
+    scratch_path,
+    total_simfiles,
+    written,
+    skipped_existing,
+    failed,
+    cases
+);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PlotReport {
     pub tool: String,
     pub version: String,
@@ -126,3 +229,6 @@ pub struct PlotReport {
     pub span_ms: f64,
     pub bias_count: usize,
 }
+crate::json::json_fields!(
+    PlotReport, tool, version, input_json, output_png, width, height, span_ms, bias_count
+);

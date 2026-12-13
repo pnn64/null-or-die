@@ -1,10 +1,9 @@
 use std::env;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use rssp::{AnalysisOptions, analyze};
-use serde::{Deserialize, Serialize};
+use null_or_die_rssp::sync_options;
+use rssp::analyze;
 
 use crate::audio::{OggDecode, decode_ogg_mono_like_python};
 use crate::bias::{
@@ -265,7 +264,7 @@ fn compare_baseline_inner(
     let trace_ctl = TraceCtl::from_env();
     state.note(format!("analyzing {}", simfile_path.display()));
     let ext = simfile_ext(simfile_path);
-    let summary = analyze(simfile_bytes, &ext, &AnalysisOptions::default())
+    let summary = analyze(simfile_bytes, &ext, &sync_options())
         .map_err(|e| format!("rssp analyze failed: {e}"))?;
     let cfg = bias_cfg_from_params(&baseline.params)?;
     let global_timing = global_timing_data(&summary)?;
@@ -1134,15 +1133,15 @@ fn read_baseline(path: &Path) -> Result<Vec<u8>, String> {
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("zst"));
     if is_zst {
-        zstd::stream::decode_all(Cursor::new(raw))
-            .map_err(|e| format!("zstd decode {} failed: {e}", path.display()))
+        crate::zstd::decode(&raw).map_err(|e| format!("zstd decode {} failed: {e}", path.display()))
     } else {
         Ok(raw)
     }
 }
 
 fn parse_baseline(bytes: Vec<u8>) -> Result<BaselineFixture, String> {
-    serde_json::from_slice::<BaselineFixture>(&bytes)
+    crate::json::parse(&bytes)
+        .and_then(|v| <BaselineFixture as crate::json::Decode>::decode(v).map_err(str::to_owned))
         .map_err(|e| format!("baseline json parse failed: {e}"))
 }
 
@@ -1221,8 +1220,7 @@ fn dump_trace(
         },
         trace: trace.clone(),
     };
-    let json = serde_json::to_vec_pretty(&payload)
-        .map_err(|e| format!("trace json encode failed for {}: {e}", out_path.display()))?;
+    let json = crate::json::pretty(&payload);
     fs::write(&out_path, json)
         .map_err(|e| format!("trace write failed for {}: {e}", out_path.display()))?;
     Ok(())
@@ -1249,7 +1247,7 @@ fn simfile_ext(path: &Path) -> String {
         .map_or_else(String::new, |s| s.to_ascii_lowercase())
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 struct ParityTraceDump {
     simfile_path: String,
     chart_index: Option<usize>,
@@ -1262,57 +1260,91 @@ struct ParityTraceDump {
     null_or_die: TraceMetric,
     trace: BiasTrace,
 }
+crate::json::json_fields!(
+    ParityTraceDump,
+    simfile_path,
+    chart_index,
+    slot,
+    steps_type,
+    difficulty,
+    description,
+    params,
+    baseline,
+    null_or_die,
+    trace
+);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 struct TraceMetric {
     bias_ms: Option<f64>,
     confidence: Option<f64>,
     conv_quint: Option<f64>,
     conv_stdev: Option<f64>,
 }
+crate::json::json_fields!(TraceMetric, bias_ms, confidence, conv_quint, conv_stdev);
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default)]
 struct BaselineFixture {
     #[cfg(test)]
-    #[serde(default)]
     simfile_path: Option<String>,
-    #[serde(default)]
     music: String,
-    #[serde(default)]
     params: BaselineParams,
-    #[serde(default)]
     charts: Vec<BaselineChart>,
 }
+crate::json::fixture_fields!(
+    BaselineFixture,
+    #[cfg(test)]
+    simfile_path,
+    music,
+    params,
+    charts
+);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct BaselineParams {
-    #[serde(default = "default_true")]
     consider_null: bool,
-    #[serde(default = "default_true")]
     consider_p9ms: bool,
-    #[serde(default = "default_fingerprint_ms")]
     fingerprint_ms: f64,
-    #[serde(default)]
     full_spectrogram: bool,
-    #[serde(default = "default_kernel_target")]
     kernel_target: String,
-    #[serde(default = "default_kernel_type")]
     kernel_type: String,
-    #[serde(default)]
     magic_offset_ms: f64,
-    #[serde(default = "default_step_ms")]
     step_ms: f64,
-    #[serde(default = "default_tolerance")]
     tolerance: f64,
-    #[serde(default = "default_window_ms")]
     window_ms: f64,
 }
+crate::json::fixture_fields!(
+    BaselineParams,
+    consider_null,
+    consider_p9ms,
+    fingerprint_ms,
+    full_spectrogram,
+    kernel_target,
+    kernel_type,
+    magic_offset_ms,
+    step_ms,
+    tolerance,
+    window_ms
+);
+crate::json::json_fields!(
+    BaselineParams,
+    consider_null,
+    consider_p9ms,
+    fingerprint_ms,
+    full_spectrogram,
+    kernel_target,
+    kernel_type,
+    magic_offset_ms,
+    step_ms,
+    tolerance,
+    window_ms
+);
 
 impl Default for BaselineParams {
     fn default() -> Self {
         Self {
-            consider_null: true,
-            consider_p9ms: true,
+            consider_null: default_true(),
+            consider_p9ms: default_true(),
             fingerprint_ms: default_fingerprint_ms(),
             full_spectrogram: false,
             kernel_target: default_kernel_target(),
@@ -1325,39 +1357,42 @@ impl Default for BaselineParams {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default)]
 struct BaselineChart {
-    #[serde(default)]
     chart_index: Option<usize>,
-    #[serde(default)]
     steps_type: Option<String>,
-    #[serde(default)]
     difficulty: Option<String>,
-    #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
     slot: Option<String>,
-    #[serde(default)]
     slot_null: Option<String>,
-    #[serde(default)]
     slot_p9ms: Option<String>,
-    #[serde(default)]
     chart_has_own_timing: Option<bool>,
-    #[serde(default)]
     music: Option<String>,
-    #[serde(default)]
     sample_rate: Option<u32>,
-    #[serde(default)]
     bias_ms: Option<f64>,
-    #[serde(default)]
     confidence: Option<f64>,
-    #[serde(default)]
     conv_quint: Option<f64>,
-    #[serde(default)]
     conv_stdev: Option<f64>,
-    #[serde(default)]
     paradigm: Option<String>,
 }
+crate::json::fixture_fields!(
+    BaselineChart,
+    chart_index,
+    steps_type,
+    difficulty,
+    description,
+    slot,
+    slot_null,
+    slot_p9ms,
+    chart_has_own_timing,
+    music,
+    sample_rate,
+    bias_ms,
+    confidence,
+    conv_quint,
+    conv_stdev,
+    paradigm
+);
 
 #[derive(Clone)]
 struct AudioCacheEntry {
@@ -1404,7 +1439,6 @@ mod tests {
     use crate::audio::OggDecode;
     use crate::cli::ParityCmd;
     use crate::fs_scan::md5_hex;
-    use walkdir::WalkDir;
 
     use super::{
         BaselineChart, chart_music_tag, compare_baseline_verbose, decode_cached_with,
@@ -1581,22 +1615,30 @@ mod tests {
     }
 
     #[test]
+    fn read_all_committed_baselines() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/baseline");
+        let files = crate::fs_scan::files_matching(&root, is_baseline_fixture);
+        assert!(!files.is_empty());
+        for path in files {
+            let raw = read_baseline(&path).unwrap();
+            let compressed = crate::zstd::encode(&raw, 19);
+            assert_eq!(crate::zstd::decode(&compressed).unwrap(), raw);
+            parse_baseline(raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        }
+    }
+
+    #[test]
     #[ignore = "slow parity sweep over all baseline fixtures; requires local simfile paths to exist"]
     fn parity_matches_all_available_baselines() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let baseline_root = manifest_dir.join("tests/baseline");
+        let baseline_root = manifest_dir.join("../../tests/baseline");
         assert!(
             baseline_root.exists(),
             "baseline directory missing: {}",
             baseline_root.display()
         );
 
-        let mut fixtures = WalkDir::new(&baseline_root)
-            .into_iter()
-            .filter_map(Result::ok)
-            .map(|entry| entry.into_path())
-            .filter(|path| is_baseline_fixture(path))
-            .collect::<Vec<_>>();
+        let mut fixtures = crate::fs_scan::files_matching(&baseline_root, is_baseline_fixture);
         fixtures.sort();
 
         let mut checked = 0usize;

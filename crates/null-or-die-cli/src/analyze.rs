@@ -2,8 +2,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rssp::{AnalysisOptions, analyze};
-use serde::Serialize;
+use null_or_die_rssp::sync_options;
+use rssp::analyze;
 
 use crate::audio::{OggDecode, decode_ogg_mono_like_python};
 use crate::bias::{
@@ -194,8 +194,7 @@ fn scan_one(
     };
     let ext = simfile_ext(path);
     let digest = md5_hex(&bytes);
-    let options = AnalysisOptions::default();
-    match analyze(&bytes, &ext, &options) {
+    match analyze(&bytes, &ext, &sync_options()) {
         Ok(summary) => {
             let mut charts = charts_from_summary(&summary.charts);
             let chart_music = chart_music_tags(&summary.charts, &summary.music_path);
@@ -703,8 +702,7 @@ fn dump_trace(
         },
         trace: trace.clone(),
     };
-    let json = serde_json::to_vec_pretty(&payload)
-        .map_err(|e| format!("trace json encode failed for {}: {e}", out_path.display()))?;
+    let json = crate::json::pretty(&payload);
     fs::write(&out_path, json)
         .map_err(|e| format!("trace write failed for {}: {e}", out_path.display()))?;
     Ok(())
@@ -725,7 +723,7 @@ fn sanitize_file_stem(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 struct AnalyzeTraceDump {
     simfile_path: String,
     chart_index: usize,
@@ -737,8 +735,20 @@ struct AnalyzeTraceDump {
     estimate: AnalyzeTraceMetric,
     trace: BiasTrace,
 }
+crate::json::json_fields!(
+    AnalyzeTraceDump,
+    simfile_path,
+    chart_index,
+    steps_type,
+    difficulty,
+    description,
+    music_tag,
+    params,
+    estimate,
+    trace
+);
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 struct AnalyzeTraceParams {
     fingerprint_ms: f64,
     window_ms: f64,
@@ -748,14 +758,31 @@ struct AnalyzeTraceParams {
     kernel_type: String,
     full_spectrogram: bool,
 }
+crate::json::json_fields!(
+    AnalyzeTraceParams,
+    fingerprint_ms,
+    window_ms,
+    step_ms,
+    magic_offset_ms,
+    kernel_target,
+    kernel_type,
+    full_spectrogram
+);
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 struct AnalyzeTraceMetric {
     bias_ms: f64,
     confidence: f64,
     conv_quint: f64,
     conv_stdev: f64,
 }
+crate::json::json_fields!(
+    AnalyzeTraceMetric,
+    bias_ms,
+    confidence,
+    conv_quint,
+    conv_stdev
+);
 
 #[cfg(test)]
 mod tests {

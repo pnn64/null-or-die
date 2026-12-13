@@ -21,12 +21,35 @@ Why:
 
 `analyze` and `parity` now share the native bias math path.
 
-OGG/Vorbis decoding uses Symphonia 0.6.1, matching deadsync's decoder and
-16-bit PCM conversion, including its compatibility handling for legacy OGG
-granule positions. Stereo analysis still takes the signed maximum of the two
-channels per frame, matching nine-or-null. `NOD_AUDIO_DECODER=symphonia` (the
-default) selects native decoding; `ffmpeg` selects the external decoder, and
-`auto` tries FFmpeg before falling back to Symphonia.
+The only external Cargo source is the pinned RSSP repository, which supplies
+`rssp` and `rssp-core`. There are no crates.io packages in the lockfile.
+After fetching that revision, use `cargo test --workspace --locked --offline`
+to run the tests, including decoding and round-tripping the baseline corpus.
+
+The native Ogg reader uses an adapted in-tree Vorbis decoder from Symphonia
+0.6.1. It keeps deadsync's 16-bit PCM conversion and handling of legacy granule
+positions. Stereo analysis takes the signed maximum of the two channels per
+frame. `NOD_AUDIO_DECODER=symphonia` selects native decoding by default.
+`ffmpeg` selects the optional external decoder and `auto` tries FFmpeg first.
+
+The spectrogram uses a four-window FFT with runtime FMA detection on x86-64.
+Its arithmetic follows RustFFT 6.4.1's AVX implementation. See
+[`licenses/`](licenses/) for the Symphonia and RustFFT license texts.
+The in-tree PNG and Zstandard writers use their own compression strategies.
+Compare decoded pixels or fixture bytes when checking equivalence.
+
+### Performance checks
+
+Run `cargo bench --bench bias_perf` for repeated bias estimation with a warmed
+runtime. Set `NOD_BENCH_RATE`, `NOD_BENCH_WINDOW` (ms) and `NOD_BENCH_SECONDS`
+to vary the input. Run `cargo bench --bench decode_perf` to decode the included
+stereo fixture or set `NOD_BENCH_OGG` to a song file. Both benchmarks accept
+`NOD_BENCH_ITERS` and measure allocations separately from timing. Growth counts
+the positive size difference on each successful reallocation. Windows also
+reports median thread cycles via `QueryThreadCycleTime`. See the
+[before and after measurements](benches/README.md) for the comparison.
+
+### Reference harness
 
 For `harness`, `--source-root` should point to the Python package root containing `nine_or_null/` (for example `nine-or-null-0.8.0/nine-or-null`). If omitted, `null-or-die` auto-detects that sibling path from the current working directory.
 
