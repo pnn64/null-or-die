@@ -17,7 +17,6 @@
 #![allow(clippy::collapsible_else_if)]
 
 mod bits;
-mod fft;
 mod mdct;
 use bits::{BitReaderRtl, Result, decode_error};
 use mdct::Imdct;
@@ -28,6 +27,7 @@ mod floor;
 mod residue;
 mod window;
 
+use crate::lanes::{Kernel, Lanes, dispatch};
 use codebook::VorbisCodebook;
 use common::*;
 use dsp::*;
@@ -42,7 +42,7 @@ pub struct VorbisDecoder {
     /// Codebooks (max. 256).
     codebooks: Vec<VorbisCodebook>,
     /// Floors (max. 64).
-    floors: Vec<Box<dyn Floor>>,
+    floors: Vec<Floor>,
     /// Residues (max. 64).
     residues: Vec<Residue>,
     /// Modes (max. 64).
@@ -90,6 +90,19 @@ impl VorbisDecoder {
     }
 
     pub(super) fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Result<()> {
+        struct Packet<'a>(&'a mut VorbisDecoder, &'a [u8], &'a mut Vec<f32>);
+        impl Kernel for Packet<'_> {
+            type Output = Result<()>;
+            #[inline(always)]
+            fn run<V: Lanes>(self) -> Result<()> {
+                self.0.decode_with::<V>(self.1, self.2)
+            }
+        }
+        dispatch(Packet(self, packet, out))
+    }
+
+    #[inline(always)]
+    fn decode_with<V: Lanes>(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Result<()> {
         let mut bs = BitReaderRtl::new(packet);
         // Section 4.3.1 - Packet Type, Mode, and Window Decode
 
@@ -213,19 +226,12 @@ impl VorbisDecoder {
                 .iter_mut()
                 .zip(&mut angle_ch.residue[..n2])
             {
-                let (new_m, new_a) = if *m > 0.0 {
-                    if *a > 0.0 {
-                        (*m, *m - *a)
-                    } else {
-                        (*m + *a, *m)
-                    }
-                } else {
-                    if *a > 0.0 {
-                        (*m, *m + *a)
-                    } else {
-                        (*m - *a, *m)
-                    }
-                };
+                // Without branches, as signs of residues are hard to predict.
+                let toward = if *m > 0.0 { *a } else { -*a };
+                let (new_m, new_a) = (
+                    if *a > 0.0 { *m } else { *m + toward },
+                    if *a > 0.0 { *m - toward } else { *m },
+                );
 
                 *m = new_m;
                 *a = new_a;
@@ -266,7 +272,7 @@ impl VorbisDecoder {
         let frames = (prev_block_n + n) / 4;
         for (i, channel) in self.dsp.channels.iter_mut().enumerate() {
             let plane = &mut self.planes[map_vorbis_channel(self.ident.n_channels, i)][..frames];
-            channel.synth(
+            channel.synth::<V>(
                 mode.block_flag,
                 prev_block_flag,
                 &self.dsp.windows,
@@ -274,21 +280,29 @@ impl VorbisDecoder {
                 plane,
             );
         }
-        // PCM16 conversion truncates and saturates. Collapse stereo before the
-        // monotonic conversion, avoiding an interleaved buffer per packet.
-        fn pcm(x: f32) -> f32 {
-            f32::from((x * 32768.0) as i16) * super::PCM_INV_SCALE
-        }
         if self.dsp.prev_block_flag.is_some() {
-            match &self.planes[..] {
-                [l, r] => out.extend(l[..frames].iter().zip(r).map(|(&x, &y)| pcm(x.max(y)))),
-                [m] => out.extend(m[..frames].iter().copied().map(pcm)),
-                planes => {
-                    out.reserve(frames * planes.len());
+            // PCM16 conversion truncates and saturates. Collapse stereo before the
+            // monotonic conversion, avoiding an interleaved buffer per packet.
+            let (first, others) = self.planes.split_first_mut().expect("at least one channel");
+            if let [right] = others {
+                for (l, r) in
+                    (first[..frames].as_chunks_mut().0.iter_mut()).zip(right.as_chunks().0)
+                {
+                    V::load(l).max(V::load(r)).pcm().store(l);
+                }
+                out.extend_from_slice(&first[..frames]);
+            } else {
+                for plane in &mut self.planes {
+                    for x in plane[..frames].as_chunks_mut().0 {
+                        V::load(x).pcm().store(x);
+                    }
+                }
+                if let [mono] = &self.planes[..] {
+                    out.extend_from_slice(&mono[..frames]);
+                } else {
+                    out.reserve(frames * self.planes.len());
                     for i in 0..frames {
-                        for plane in planes {
-                            out.push(pcm(plane[i]));
-                        }
+                        out.extend(self.planes.iter().map(|plane| plane[i]));
                     }
                 }
             }
@@ -333,7 +347,7 @@ pub(super) fn identify(packet: &[u8]) -> Result<IdentHeader> {
 
 struct Setup {
     codebooks: Vec<VorbisCodebook>,
-    floors: Vec<Box<dyn Floor>>,
+    floors: Vec<Floor>,
     residues: Vec<Residue>,
     mappings: Vec<Mapping>,
     modes: Vec<Mode>,
@@ -380,9 +394,19 @@ fn read_setup(packet: &[u8], ident: &IdentHeader) -> Result<Setup> {
     })
 }
 
+/// Collecting into a `Result` would not reserve the space.
+fn read_list<T>(count: u32, mut read: impl FnMut() -> Result<T>) -> Result<Vec<T>> {
+    let mut list = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        list.push(read()?);
+    }
+    Ok(list)
+}
+
 fn read_codebooks(bs: &mut BitReaderRtl<'_>) -> Result<Vec<VorbisCodebook>> {
     let count = bs.read_bits_leq32(8)? + 1;
-    (0..count).map(|_| VorbisCodebook::read(bs)).collect()
+    let mut scratch = Default::default();
+    read_list(count, || VorbisCodebook::read(bs, &mut scratch))
 }
 
 fn read_time_domain_transforms(bs: &mut BitReaderRtl<'_>) -> Result<()> {
@@ -403,11 +427,9 @@ fn read_floors(
     bs0_exp: u8,
     bs1_exp: u8,
     max_codebook: u8,
-) -> Result<Vec<Box<dyn Floor>>> {
+) -> Result<Vec<Floor>> {
     let count = bs.read_bits_leq32(6)? + 1;
-    (0..count)
-        .map(|_| read_floor(bs, bs0_exp, bs1_exp, max_codebook))
-        .collect()
+    read_list(count, || read_floor(bs, bs0_exp, bs1_exp, max_codebook))
 }
 
 fn read_floor(
@@ -415,7 +437,7 @@ fn read_floor(
     bs0_exp: u8,
     bs1_exp: u8,
     max_codebook: u8,
-) -> Result<Box<dyn Floor>> {
+) -> Result<Floor> {
     let floor_type = bs.read_bits_leq32(16)?;
 
     match floor_type {
@@ -427,7 +449,7 @@ fn read_floor(
 
 fn read_residues(bs: &mut BitReaderRtl<'_>, max_codebook: u8) -> Result<Vec<Residue>> {
     let count = bs.read_bits_leq32(6)? + 1;
-    (0..count).map(|_| read_residue(bs, max_codebook)).collect()
+    read_list(count, || read_residue(bs, max_codebook))
 }
 
 fn read_residue(bs: &mut BitReaderRtl<'_>, max_codebook: u8) -> Result<Residue> {
@@ -446,9 +468,9 @@ fn read_mappings(
     max_residue: u8,
 ) -> Result<Vec<Mapping>> {
     let count = bs.read_bits_leq32(6)? + 1;
-    (0..count)
-        .map(|_| read_mapping(bs, audio_channels, max_floor, max_residue))
-        .collect()
+    read_list(count, || {
+        read_mapping(bs, audio_channels, max_floor, max_residue)
+    })
 }
 
 fn read_mapping(
@@ -467,7 +489,7 @@ fn read_mapping(
 
 fn read_modes(bs: &mut BitReaderRtl<'_>, max_mapping: u8) -> Result<Vec<Mode>> {
     let count = bs.read_bits_leq32(6)? + 1;
-    (0..count).map(|_| read_mode(bs, max_mapping)).collect()
+    read_list(count, || read_mode(bs, max_mapping))
 }
 
 #[derive(Debug)]

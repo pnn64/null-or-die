@@ -5,9 +5,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::mdct::Imdct;
-
-use super::window::Windows;
+use super::mdct::{Block, Imdct};
+use super::window::{Window, Windows};
+use crate::lanes::Lanes;
 
 pub struct Dsp {
     /// DSP channels (max. 256 per-spec, but actually limited to 32 by Symphonia).
@@ -29,10 +29,8 @@ pub struct DspChannel {
     pub residue: Vec<f32>,
     /// Do not decode!
     pub do_not_decode: bool,
-    /// The output buffer for the IMDCT.
-    imdct: Vec<f32>,
-    /// Samples saved from the last IMDCT for overlap-add.
-    overlap: Vec<f32>,
+    /// The last quarter of the previous block, for overlap-add. The third is its mirror image.
+    overlap: Vec<[f32; 8]>,
     /// Short block size.
     bs0: usize,
     /// Long block size.
@@ -47,15 +45,15 @@ impl DspChannel {
         DspChannel {
             floor: vec![0.0; bs1 >> 1],
             residue: vec![0.0; bs1 >> 1],
-            imdct: vec![0.0; bs1],
-            overlap: vec![0.0; bs1 >> 1],
+            overlap: vec![[0.0; 8]; bs1 >> 5],
             do_not_decode: false,
             bs0,
             bs1,
         }
     }
 
-    pub fn synth(
+    #[inline(always)]
+    pub fn synth<V: Lanes>(
         &mut self,
         block_flag: bool,
         prev_block_flag: bool,
@@ -63,75 +61,52 @@ impl DspChannel {
         imdct: &mut Imdct,
         buf: &mut [f32],
     ) {
-        // Block size of the current block.
-        let bs = if block_flag { self.bs1 } else { self.bs0 };
+        // Eighths of a quarter of the current, the previous, and the shorter of the two blocks.
+        let [now, prev] = [block_flag, prev_block_flag]
+            .map(|long| if long { self.bs1 } else { self.bs0 } / 4 / 8);
+        let both = now.min(prev);
 
         // Perform the inverse MDCT on the audio spectrum.
-        imdct.imdct(&self.floor[..bs / 2], &mut self.imdct[..bs]);
+        let current = imdct.imdct::<V>(&self.floor[..2 * 8 * now]);
 
-        // Overlap-add and windowing with the previous buffer.
+        // Overlap-add and windowing with the previous block, around the center of its right half
+        // and of the left half of the current one. What a longer block has beyond the shorter one
+        // is left as is.
         let win = if block_flag && prev_block_flag {
             &windows.long
         } else {
             &windows.short
         };
-
-        if prev_block_flag == block_flag {
-            // Both the previous and current blocks are either short or long, or there was no
-            // previous block. In the former case, there is a complete overlap, in the latter, the
-            // current block will only be windowed.
-            overlap_add(buf, &self.overlap[..bs / 2], &self.imdct[..bs / 2], win);
-        } else if prev_block_flag && !block_flag {
-            // The previous block is long and the current block is short.
-            let start = (self.bs1 - self.bs0) / 4;
-            let end = start + self.bs0 / 2;
-
-            // Unity samples (no overlap).
-            buf[..start].copy_from_slice(&self.overlap[..start]);
-
-            // Overlapping samples.
-            overlap_add(
-                &mut buf[start..],
-                &self.overlap[start..end],
-                &self.imdct[..self.bs0 / 2],
-                win,
-            );
-        } else {
-            // The previous block is short and the current block is long.
-            let start = (self.bs1 - self.bs0) / 4;
-            let end = start + self.bs0 / 2;
-
-            // Overlapping samples.
-            overlap_add(
-                &mut buf[..self.bs0 / 2],
-                &self.overlap[..self.bs0 / 2],
-                &self.imdct[start..end],
-                win,
-            );
-
-            // Unity samples (no overlap).
-            buf[self.bs0 / 2..].copy_from_slice(&self.imdct[end..self.bs1 / 2]);
+        let (buf, _) = buf.as_chunks_mut::<8>();
+        let (before, buf) = buf.split_at_mut(prev - both);
+        let (overlapped, after) = buf.split_at_mut(2 * both);
+        for (out, x) in before.iter_mut().rev().zip(&self.overlap[both..prev]) {
+            V::load(x).reverse().store(out);
+        }
+        overlap_add::<V>(overlapped, &self.overlap[..both], &current[..both], win);
+        for (out, x) in after.iter_mut().zip(&current[both..]) {
+            *out = x.re;
         }
 
-        // Save right-half of IMDCT buffer for later.
-        self.overlap[..bs / 2].copy_from_slice(&self.imdct[bs / 2..bs]);
+        // Save the right half for later.
+        for (overlap, x) in self.overlap.iter_mut().zip(current) {
+            *overlap = x.im;
+        }
     }
 }
 
+/// Windows and adds two halves, given from the center outwards.
 #[inline(always)]
-fn overlap_add(out: &mut [f32], left: &[f32], right: &[f32], win: &[f32]) {
-    assert!(left.len() == right.len());
-    assert!(left.len() == win.len());
-    assert!(left.len() == out.len());
+fn overlap_add<V: Lanes>(out: &mut [[f32; 8]], prev: &[[f32; 8]], now: &[Block], win: &Window) {
+    let (left, right) = out.split_at_mut(prev.len());
+    assert!(right.len() == win.len());
+    let inputs = prev.iter().zip(now).zip(win);
 
-    let iter = left
-        .iter()
-        .zip(right)
-        .zip(win.iter().rev())
-        .zip(win)
-        .zip(out);
-
-    for ((((&s0, &s1), &w0), &w1), out) in iter {
-        *out = s0 * w0 + s1 * w1;
+    for ((left, right), ((prev, now), [upper, lower])) in
+        left.iter_mut().rev().zip(right).zip(inputs)
+    {
+        let [prev, now, upper, lower] = [prev, &now.re, upper, lower].map(|x| V::load(x));
+        (prev.mul(upper).sub(now.mul(lower)).reverse()).store(left);
+        prev.mul(lower).add(now.mul(upper)).store(right);
     }
 }

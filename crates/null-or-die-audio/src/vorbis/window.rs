@@ -7,33 +7,42 @@
 
 use std::f64::consts;
 
-/// For a given window size, generates the curve of the left-half of the window.
-fn generate_win_curve(bs: usize) -> Vec<f32> {
+/// The left half of a window, from its middle outwards: eight values of the upper part of the
+/// slope, and the eight values of the lower part that mirror them.
+pub type Window = Vec<[[f32; 8]; 2]>;
+
+fn window(bs: usize) -> Window {
     let len = bs / 2;
     let denom = f64::from(len as u32);
-
-    let mut slope = vec![0.0; len];
-
-    for (i, s) in slope.iter_mut().enumerate() {
+    let slope = |i: usize| {
         let num = f64::from(i as u32) + 0.5;
         let frac = consts::FRAC_PI_2 * (num / denom);
-        *s = (consts::FRAC_PI_2 * frac.sin().powi(2)).sin() as f32
-    }
+        (consts::FRAC_PI_2 * frac.sin().powi(2)).sin() as f32
+    };
 
-    slope
+    (0..len / 2)
+        .step_by(8)
+        .map(|i| {
+            [
+                std::array::from_fn(|k| slope(len / 2 + i + k)),
+                std::array::from_fn(|k| slope(len / 2 - 1 - i - k)),
+            ]
+        })
+        .collect()
 }
 
 pub struct Windows {
     /// Short block window left-half curve.
-    pub short: Vec<f32>,
+    pub short: Window,
     /// Long block window left-half curve.
-    pub long: Vec<f32>,
+    pub long: Window,
 }
 
 impl Windows {
     pub fn new(blocksize0: usize, blocksize1: usize) -> Self {
-        let short = generate_win_curve(blocksize0);
-        let long = generate_win_curve(blocksize1);
-        Windows { short, long }
+        Windows {
+            short: window(blocksize0),
+            long: window(blocksize1),
+        }
     }
 }

@@ -5,25 +5,42 @@ use super::{
 use std::path::Path;
 
 pub(super) fn checksum(page: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut t = [0; 256];
+    // TABLES[n][x] advances byte x past n more bytes, to look up 16 at once.
+    static TABLES: [[u32; 256]; 16] = {
+        let mut t = [[0; 256]; 16];
         let mut i = 0;
-        while i < 256 {
-            let mut x = (i as u32) << 24;
+        while i < 16 * 256 {
+            let (n, byte) = (i / 256, i % 256);
+            let mut x = if n == 0 {
+                (byte as u32) << 24
+            } else {
+                t[n - 1][byte]
+            };
             let mut j = 0;
             while j < 8 {
                 x = (x << 1) ^ if x >> 31 != 0 { 0x04c11db7 } else { 0 };
                 j += 1;
             }
-            t[i] = x;
+            t[n][byte] = x;
             i += 1;
         }
         t
     };
-    let step = |crc: u32, &byte: &u8| (crc << 8) ^ TABLE[((crc >> 24) as u8 ^ byte) as usize];
-    let crc = page[..22].iter().fold(0, step);
-    let crc = [0; 4].iter().fold(crc, step);
-    page[26..].iter().fold(crc, step)
+    fn update(mut crc: u32, bytes: &[u8]) -> u32 {
+        let (blocks, rest) = bytes.as_chunks::<16>();
+        for block in blocks {
+            let mut x = *block;
+            for (x, crc) in x.iter_mut().zip(crc.to_be_bytes()) {
+                *x ^= crc;
+            }
+            crc = (0..16).fold(0, |crc, i| crc ^ TABLES[15 - i][usize::from(x[i])]);
+        }
+        rest.iter().fold(crc, |crc, &byte| {
+            (crc << 8) ^ TABLES[0][usize::from((crc >> 24) as u8 ^ byte)]
+        })
+    }
+    let crc = update(update(0, &page[..22]), &[0; 4]);
+    update(crc, &page[26..])
 }
 
 struct Page<'a> {
@@ -105,7 +122,8 @@ pub(super) fn decode(data: &[u8], path: &Path) -> Result<(IdentHeader, Vec<f32>)
         .filter(|p| p.serial == serial && p.granule <= data.len() as u64 * 1024)
         .map_or(0, |p| p.granule as usize);
     let mut out = Vec::with_capacity((hint + 4096).saturating_mul(stride).min(1 << 26));
-    let mut partial = Vec::new();
+    // Large enough for the setup header of common encoders.
+    let mut partial = Vec::with_capacity(1 << 13);
     let mut decoder: Option<VorbisDecoder> = None;
     let mut previous_end = None;
     for p in pages.filter(|p| p.serial == serial) {

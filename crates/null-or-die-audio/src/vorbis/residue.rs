@@ -6,7 +6,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::cmp::min;
-use std::convert::TryInto;
 
 use super::DspChannel;
 use super::bits::{BitReaderRtl, Error, Result, decode_error};
@@ -39,6 +38,8 @@ struct ResidueSetup {
     residue_partition_size: u32,
     /// Residue classifications (max. value 64).
     residue_classifications: u8,
+    /// The factor to divide by the number of classifications with.
+    residue_class_reciprocal: u64,
     /// Codebook for reading partition classifications.
     residue_classbook: u8,
     /// Codebooks for each partition classification.
@@ -90,7 +91,8 @@ impl Residue {
             return decode_error("vorbis: invalid residue begin and end");
         }
 
-        let mut residue_vq_books = Vec::<ResidueVqClass>::new();
+        let mut residue_vq_books =
+            Vec::<ResidueVqClass>::with_capacity(usize::from(residue_classifications));
 
         for _ in 0..residue_classifications {
             let low_bits = bs.read_bits_leq32(3)? as u8;
@@ -139,6 +141,7 @@ impl Residue {
             residue_end,
             residue_partition_size,
             residue_classifications,
+            residue_class_reciprocal: class_reciprocal(residue_classifications),
             residue_classbook,
             residue_vq_class: residue_vq_books,
             residue_max_pass,
@@ -147,6 +150,7 @@ impl Residue {
         Ok(residue)
     }
 
+    #[inline(always)]
     pub fn read_residue(
         &mut self,
         bs: &mut BitReaderRtl<'_>,
@@ -181,6 +185,7 @@ impl Residue {
     }
 
     /// Deinterleave samples from the type 2 format buffer into channel buffers.
+    #[inline(always)]
     fn deinterleave_2(&mut self, residue_channels: &BitSet256, channels: &mut [DspChannel]) {
         match residue_channels.count() {
             2 => {
@@ -224,6 +229,7 @@ impl Residue {
         }
     }
 
+    #[inline(always)]
     fn read_residue_inner_type_2(
         &mut self,
         bs: &mut BitReaderRtl<'_>,
@@ -282,6 +288,7 @@ impl Residue {
                         code,
                         parts_per_classword,
                         self.setup.residue_classifications as u32,
+                        self.setup.residue_class_reciprocal,
                         &mut self.part_classes[part_first..],
                     );
                 }
@@ -300,9 +307,8 @@ impl Residue {
                         let part_start = limit_residue_begin + part_size * part;
 
                         // Residue type 2 is implemented in term of type 1.
-                        read_residue_partition_format1(
+                        vq_book.add_vectors(
                             bs,
-                            vq_book,
                             &mut self.type2_buf[part_start..part_start + part_size],
                         )?;
                     }
@@ -315,6 +321,7 @@ impl Residue {
         Ok(())
     }
 
+    #[inline(always)]
     fn read_residue_inner_type_0_1(
         &mut self,
         bs: &mut BitReaderRtl<'_>,
@@ -385,6 +392,7 @@ impl Residue {
                             code,
                             parts_per_classword,
                             self.setup.residue_classifications as u32,
+                            self.setup.residue_class_reciprocal,
                             &mut self.part_classes[part_first + i * parts_to_read..],
                         );
                     }
@@ -419,9 +427,8 @@ impl Residue {
                                     vq_book,
                                     &mut channel.residue[part_start..part_start + part_size],
                                 ),
-                                1 => read_residue_partition_format1(
+                                1 => vq_book.add_vectors(
                                     bs,
-                                    vq_book,
                                     &mut channel.residue[part_start..part_start + part_size],
                                 ),
                                 _ => unreachable!(),
@@ -441,7 +448,7 @@ impl Residue {
     #[inline]
     fn prepare_partition_classes(&mut self, len: usize) {
         if self.part_classes.len() < len {
-            self.part_classes.resize(len, Default::default());
+            self.part_classes = vec![0; len];
         }
     }
 
@@ -450,39 +457,39 @@ impl Residue {
     #[inline]
     fn prepare_type_2_format_buffer(&mut self, len: usize) {
         if self.type2_buf.len() < len {
-            self.type2_buf.resize(len, Default::default());
+            self.type2_buf = vec![0.0; len];
+        } else {
+            self.type2_buf[..len].fill(0.0);
         }
-        self.type2_buf[..len].fill(0.0);
     }
 }
 
-fn decode_classes(mut val: u32, parts_per_classword: u16, classifications: u32, out: &mut [u8]) {
-    let parts_per_classword = usize::from(parts_per_classword);
+/// The factor to divide by `classifications` with, in units of 2^-32. It is exact as classwords
+/// have up to 17 bits and there are up to 64 classes.
+fn class_reciprocal(classifications: u8) -> u64 {
+    (1u64 << 32).div_ceil(u64::from(classifications))
+}
 
-    // The number of partitions that need a class assignment.
-    let num_parts = out.len();
-
-    // If the number of partitions per classword is greater than the number of partitions that need
-    // a class assignment, then the excess classes must be dropped because class assignments are
-    // assigned in reverse order.
-    let skip = if parts_per_classword > num_parts {
-        let skip = parts_per_classword - num_parts;
-
-        for _ in 0..skip {
-            val /= classifications;
+/// Splits a classword into the classes of its partitions, the last of which is the least
+/// significant digit. Classes beyond the end of `out` are dropped.
+#[inline(always)]
+fn decode_classes(
+    mut val: u32,
+    parts_per_classword: u16,
+    classifications: u32,
+    reciprocal: u64,
+    out: &mut [u8],
+) {
+    for part in (0..usize::from(parts_per_classword)).rev() {
+        let rest = ((u64::from(val) * reciprocal) >> 32) as u32;
+        if let Some(out) = out.get_mut(part) {
+            *out = (val - rest * classifications) as u8;
         }
-
-        skip
-    } else {
-        0
-    };
-
-    for out in out[..parts_per_classword - skip].iter_mut().rev() {
-        *out = (val % classifications) as u8;
-        val /= classifications;
+        val = rest;
     }
 }
 
+#[inline(always)]
 fn read_residue_partition_format0(
     bs: &mut BitReaderRtl<'_>,
     codebook: &VorbisCodebook,
@@ -501,50 +508,20 @@ fn read_residue_partition_format0(
     Ok(())
 }
 
-#[inline(always)]
-fn read_residue_partition_format1(
-    bs: &mut BitReaderRtl<'_>,
-    codebook: &VorbisCodebook,
-    out: &mut [f32],
-) -> Result<()> {
-    let dim = codebook.dimensions() as usize;
+#[cfg(test)]
+mod tests {
+    use super::{class_reciprocal, decode_classes};
 
-    // For small dimensions it is too expensive to use iterator loops. Special case small sizes
-    // to improve performance.
-    match dim {
-        2 => {
-            for out in out.chunks_exact_mut(2) {
-                let vq = codebook.read_vq(bs)?;
-
-                // Amortize the cost of the bounds check.
-                let v: [f32; 2] = vq.try_into().expect("vq has exactly dim=2 elements");
-
-                out[0] += v[0];
-                out[1] += v[1];
-            }
-        }
-        4 => {
-            for out in out.chunks_exact_mut(4) {
-                let vq = codebook.read_vq(bs)?;
-
-                let v: [f32; 4] = vq.try_into().expect("vq has exactly dim=4 elements");
-
-                out[0] += v[0];
-                out[1] += v[1];
-                out[2] += v[2];
-                out[3] += v[3];
-            }
-        }
-        _ => {
-            for out in out.chunks_exact_mut(dim) {
-                let vq = codebook.read_vq(bs)?;
-
-                for (o, &v) in out.iter_mut().zip(vq) {
-                    *o += v;
-                }
+    #[test]
+    fn classes_are_the_digits_of_the_classword() {
+        for classifications in 1..=64 {
+            let reciprocal = class_reciprocal(classifications as u8);
+            for val in (0..=128 * 1024).step_by(7).chain([128 * 1024 - 1]) {
+                let mut out = [0; 3];
+                decode_classes(val, 4, classifications, reciprocal, &mut out);
+                let digit = |i| (val / classifications.pow(i) % classifications) as u8;
+                assert_eq!(out, [digit(3), digit(2), digit(1)]);
             }
         }
     }
-
-    Ok(())
 }

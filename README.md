@@ -32,8 +32,9 @@ positions. Stereo analysis takes the signed maximum of the two channels per
 frame. `NOD_AUDIO_DECODER=symphonia` selects native decoding by default.
 `ffmpeg` selects the optional external decoder and `auto` tries FFmpeg first.
 
-The spectrogram uses a four-window FFT with runtime FMA detection on x86-64.
-Its arithmetic follows RustFFT 6.4.1's AVX implementation. See
+The decoder and the spectrogram's four-window FFT detect AVX2 and FMA at runtime
+on x86-64, and give the same results without them.
+The FFT's arithmetic follows RustFFT 6.4.1's AVX implementation. See
 [`licenses/`](licenses/) for the Symphonia and RustFFT license texts.
 The in-tree PNG and Zstandard writers use their own compression strategies.
 Compare decoded pixels or fixture bytes when checking equivalence.

@@ -3,7 +3,8 @@ mod support;
 use support::{env_usize, measure};
 
 use null_or_die_core::{
-    BiasCfg, BiasKernel, BiasRuntime, KernelTarget, estimate_bias_with_beat_fn_reuse,
+    BiasCfg, BiasKernel, BiasRuntime, KernelTarget, estimate_bias_with_beat_fn_plot_reuse,
+    estimate_bias_with_beat_fn_reuse,
 };
 
 fn main() {
@@ -28,6 +29,14 @@ fn main() {
     println!("audio_seconds={seconds}");
     println!("sample_rate_hz={sample_rate_hz}");
     println!("window_ms={}", cfg.window_ms);
+    if env_usize("NOD_BENCH_PLOT", 0) != 0 {
+        println!("output=plot");
+        return measure(iterations, || {
+            let beat = |beat| beat as f64 * 0.5;
+            estimate_bias_with_beat_fn_plot_reuse(&audio, sample_rate_hz, &cfg, &mut runtime, beat)
+                .expect("synthetic benchmark plot should succeed")
+        });
+    }
     measure(iterations, || {
         run_estimate(&audio, sample_rate_hz, &cfg, &mut runtime)
     });

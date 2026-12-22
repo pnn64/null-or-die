@@ -56,25 +56,27 @@ fn unpack_vq_lookup_type1(
 ) -> Vec<f32> {
     let mut vq_lookup = vec![0.0; codebook_entries as usize * codebook_dimensions as usize];
 
-    for (v, value_vector) in vq_lookup
-        .chunks_exact_mut(codebook_dimensions as usize)
-        .enumerate()
-    {
-        let lookup_offset = v as u32;
+    // The elements of a vector are the digits of its index. Indices have up to 17 bits, for which
+    // multiplying by the reciprocal divides exactly.
+    let reciprocal = (1u64 << 40).div_ceil(u64::from(lookup_values.max(1)));
 
+    for (value_vector, mut index) in vq_lookup
+        .chunks_exact_mut(codebook_dimensions as usize)
+        .zip(0u32..)
+    {
         let mut last = 0.0;
-        let mut index_divisor = 1;
 
         for value in value_vector.iter_mut() {
-            let multiplicand_offset = ((lookup_offset / index_divisor) % lookup_values) as usize;
+            let rest = ((u64::from(index) * reciprocal) >> 40) as u32;
+            let multiplicand = multiplicands[(index - rest * lookup_values) as usize];
 
-            *value = f32::from(multiplicands[multiplicand_offset]) * delta_value + min_value + last;
+            *value = f32::from(multiplicand) * delta_value + min_value + last;
 
             if sequence_p {
                 last = *value;
             }
 
-            index_divisor *= lookup_values;
+            index = rest;
         }
     }
 
@@ -111,7 +113,7 @@ fn unpack_vq_lookup_type2(
     vq_lookup
 }
 
-fn synthesize_codewords(code_lens: &[u8]) -> Result<Vec<u32>> {
+fn synthesize_codewords(code_lens: &[u8], codewords: &mut Vec<u32>) -> Result<()> {
     // This codeword generation algorithm works by maintaining a table of the next valid codeword for
     // each codeword length.
     //
@@ -128,7 +130,7 @@ fn synthesize_codewords(code_lens: &[u8]) -> Result<Vec<u32>> {
     // lengths < N to account for jumping between nodes.
     //
     // This algorithm is a modified version of the one found in the Vorbis reference implementation.
-    let mut codewords = Vec::with_capacity(code_lens.len());
+    clear_for(codewords, code_lens.len());
 
     let mut next_codeword = [0u32; 33];
 
@@ -208,7 +210,24 @@ fn synthesize_codewords(code_lens: &[u8]) -> Result<Vec<u32>> {
         return decode_error("vorbis: codebook underspecified");
     }
 
-    Ok(codewords)
+    Ok(())
+}
+
+/// Buffers to read the codebooks of a stream with.
+#[derive(Default)]
+pub struct Scratch {
+    code_lens: Vec<u8>,
+    code_values: Vec<u32>,
+    code_words: Vec<u32>,
+    multiplicands: Vec<u16>,
+}
+
+/// Empties a buffer that is about to get up to `len` elements, without copying old ones.
+fn clear_for<T>(buffer: &mut Vec<T>, len: usize) {
+    buffer.clear();
+    if buffer.capacity() < len {
+        *buffer = Vec::with_capacity(len);
+    }
 }
 
 pub struct VorbisCodebook {
@@ -218,7 +237,14 @@ pub struct VorbisCodebook {
 }
 
 impl VorbisCodebook {
-    pub fn read(bs: &mut BitReaderRtl<'_>) -> Result<Self> {
+    pub fn read(bs: &mut BitReaderRtl<'_>, scratch: &mut Scratch) -> Result<Self> {
+        let Scratch {
+            code_lens,
+            code_values,
+            code_words,
+            multiplicands,
+        } = scratch;
+
         // Verify codebook synchronization word.
         let sync = bs.read_bits_leq32(24)?;
 
@@ -248,8 +274,9 @@ impl VorbisCodebook {
         // Ordered flag.
         let is_length_ordered = bs.read_bool()?;
 
-        let mut code_lens = Vec::<u8>::with_capacity(codebook_entries as usize);
-        let mut code_values = Vec::<u32>::with_capacity(codebook_entries as usize);
+        // One more for the special case of a single entry.
+        clear_for(code_lens, codebook_entries as usize + 1);
+        clear_for(code_values, codebook_entries as usize + 1);
 
         if !is_length_ordered {
             // Codeword list is not length ordered.
@@ -343,7 +370,7 @@ impl VorbisCodebook {
                     _ => unreachable!(),
                 };
 
-                let mut multiplicands = Vec::<u16>::with_capacity(lookup_values as usize);
+                clear_for(multiplicands, lookup_values as usize);
 
                 for _ in 0..lookup_values {
                     multiplicands.push(bs.read_bits_leq32(value_bits)? as u16);
@@ -351,7 +378,7 @@ impl VorbisCodebook {
 
                 let vq_lookup = match lookup_type {
                     1 => unpack_vq_lookup_type1(
-                        &multiplicands,
+                        multiplicands,
                         min_value,
                         delta_value,
                         sequence_p,
@@ -360,7 +387,7 @@ impl VorbisCodebook {
                         lookup_values,
                     ),
                     2 => unpack_vq_lookup_type2(
-                        &multiplicands,
+                        multiplicands,
                         min_value,
                         delta_value,
                         sequence_p,
@@ -376,10 +403,10 @@ impl VorbisCodebook {
         };
 
         // Generate a canonical list of codewords given the set of codeword lengths.
-        let code_words = synthesize_codewords(&code_lens)?;
+        synthesize_codewords(code_lens, code_words)?;
 
         // Finally, generate the codebook with a reverse (LSb) bit order.
-        let codebook = Codebook::new(&code_words, &code_lens, &code_values)?;
+        let codebook = Codebook::new(code_words, code_lens, code_values)?;
         Ok(VorbisCodebook {
             codebook,
             dimensions: codebook_dimensions,
@@ -408,6 +435,62 @@ impl VorbisCodebook {
         }
     }
 
+    /// Reads a vector for each `dimensions` elements of `out` and adds it to them.
+    #[inline(always)]
+    pub fn add_vectors(&self, bs: &mut BitReaderRtl<'_>, out: &mut [f32]) -> Result<()> {
+        // Common sizes have their own loops, for vectors that fit in a register.
+        let done = match self.dimensions {
+            2 => self.add_many::<2>(bs, out),
+            4 => self.add_many::<4>(bs, out),
+            8 => self.add_many::<8>(bs, out),
+            _ => 0,
+        };
+        for out in out[done..].chunks_exact_mut(self.dimensions as usize) {
+            for (o, &v) in out.iter_mut().zip(self.read_vq(bs)?) {
+                *o += v;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds vectors in groups, and returns how many elements that covered: it stops if their codes
+    /// can be too long, and at the end of the packet.
+    #[inline(always)]
+    fn add_many<const DIM: usize>(&self, bs: &mut BitReaderRtl<'_>, out: &mut [f32]) -> usize {
+        let vectors = self.vq_vec.as_deref().unwrap_or_default();
+        let vectors = vectors.as_chunks::<DIM>().0;
+        if vectors.is_empty() {
+            return 0;
+        }
+        // Work on a copy of the reader, which can stay in registers.
+        let mut reader = *bs;
+        let mut done = 0;
+        for out in out.as_chunks_mut::<DIM>().0.as_chunks_mut::<4>().0 {
+            let Some(entries) = self.codebook.read_many::<4>(&mut reader) else {
+                break;
+            };
+            for (out, entry) in out.iter_mut().zip(entries) {
+                for (o, v) in out.iter_mut().zip(&vectors[entry as usize]) {
+                    *o += v;
+                }
+            }
+            done += 4 * DIM;
+        }
+        for out in out[done..].as_chunks_mut::<DIM>().0.as_chunks_mut::<2>().0 {
+            let Some(entries) = self.codebook.read_many::<2>(&mut reader) else {
+                break;
+            };
+            for (out, entry) in out.iter_mut().zip(entries) {
+                for (o, v) in out.iter_mut().zip(&vectors[entry as usize]) {
+                    *o += v;
+                }
+            }
+            done += 2 * DIM;
+        }
+        *bs = reader;
+        done
+    }
+
     #[inline(always)]
     pub fn dimensions(&self) -> u16 {
         self.dimensions
@@ -416,7 +499,7 @@ impl VorbisCodebook {
 
 #[cfg(test)]
 mod tests {
-    use super::{ilog, lookup1_values, synthesize_codewords};
+    use super::{ilog, lookup1_values, synthesize_codewords, unpack_vq_lookup_type1};
 
     #[test]
     fn verify_ilog() {
@@ -479,17 +562,44 @@ mod tests {
     }
 
     #[test]
+    fn vectors_are_the_digits_of_their_index() {
+        for (entries, dimensions) in [(0, 2), (1, 1), (81, 4), (6561, 4), (100, 3), (131_072, 1)] {
+            let base = lookup1_values(entries, dimensions);
+            let multiplicands: Vec<u16> = (0..base).map(|i| (i * 7 % 65_536) as u16).collect();
+            let vectors = unpack_vq_lookup_type1(
+                &multiplicands,
+                -3.5,
+                0.25,
+                false,
+                entries,
+                dimensions,
+                base,
+            );
+            assert_eq!(vectors.len(), entries as usize * usize::from(dimensions));
+            for (i, &value) in vectors.iter().enumerate() {
+                let (index, k) = (
+                    i as u32 / u32::from(dimensions),
+                    i as u32 % u32::from(dimensions),
+                );
+                let digit = index / base.pow(k) % base;
+                assert_eq!(value, f32::from(multiplicands[digit as usize]) * 0.25 - 3.5);
+            }
+        }
+    }
+
+    #[test]
     fn verify_synthesize_codewords() {
         const CODEWORD_LENGTHS: &[u8] = &[2, 4, 4, 4, 4, 2, 3, 3];
         const EXPECTED_CODEWORDS: &[u32] = &[0, 0x4, 0x5, 0x6, 0x7, 0x2, 0x6, 0x7];
-        let codewords = synthesize_codewords(CODEWORD_LENGTHS).unwrap();
+        let mut codewords = Vec::new();
+        synthesize_codewords(CODEWORD_LENGTHS, &mut codewords).unwrap();
         assert_eq!(&codewords, EXPECTED_CODEWORDS);
     }
 
     #[test]
     fn verify_synthesize_codewords_overspecified() {
         // These codebooks are overspecified and shouldn't panic.
-        assert!(synthesize_codewords(&[1, 1, 1]).is_err());
-        assert!(synthesize_codewords(&[1, 1, 32]).is_err());
+        assert!(synthesize_codewords(&[1, 1, 1], &mut Vec::new()).is_err());
+        assert!(synthesize_codewords(&[1, 1, 32], &mut Vec::new()).is_err());
     }
 }

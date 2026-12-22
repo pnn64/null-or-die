@@ -1,6 +1,8 @@
 mod bias;
 mod compat;
 mod fft;
+#[cfg(target_arch = "x86_64")]
+mod log2;
 mod model;
 
 pub use bias::{

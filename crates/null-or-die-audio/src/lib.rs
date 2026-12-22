@@ -3,6 +3,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
+mod lanes;
 mod ogg;
 mod vorbis;
 const PCM_INV_SCALE: f32 = 1.0 / 32768.0;

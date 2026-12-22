@@ -6,7 +6,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::cmp::min;
-use std::collections::HashSet;
 
 use super::bits::{BitReaderRtl, Error, Result, decode_error};
 use super::codebook::VorbisCodebook;
@@ -109,14 +108,41 @@ macro_rules! try_or_ret {
     };
 }
 
-pub trait Floor: Send + Sync {
-    fn read_channel(
+/// Common encoders only write floor 1, so just the other one is worth a box.
+#[allow(clippy::large_enum_variant)]
+pub enum Floor {
+    Zero(Box<Floor0>),
+    One(Floor1),
+}
+
+impl Floor {
+    #[inline(always)]
+    pub fn read_channel(
         &mut self,
         bs: &mut BitReaderRtl<'_>,
         codebooks: &[VorbisCodebook],
-    ) -> Result<()>;
-    fn is_unused(&self) -> bool;
-    fn synthesis(&mut self, bs_exp: u8, floor: &mut [f32]) -> Result<()>;
+    ) -> Result<()> {
+        match self {
+            Floor::Zero(floor) => floor.read_channel(bs, codebooks),
+            Floor::One(floor) => floor.read_channel(bs, codebooks),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_unused(&self) -> bool {
+        match self {
+            Floor::Zero(floor) => floor.is_unused,
+            Floor::One(floor) => floor.is_unused,
+        }
+    }
+
+    #[inline(always)]
+    pub fn synthesis(&mut self, bs_exp: u8, floor: &mut [f32]) -> Result<()> {
+        match self {
+            Floor::Zero(this) => this.synthesis(bs_exp, floor),
+            Floor::One(this) => this.synthesis(bs_exp, floor),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -149,15 +175,15 @@ impl Floor0 {
         bs0_exp: u8,
         bs1_exp: u8,
         max_codebook: u8,
-    ) -> Result<Box<dyn Floor>> {
+    ) -> Result<Floor> {
         let setup = Self::read_setup(bs, bs0_exp, bs1_exp, max_codebook)?;
 
-        Ok(Box::new(Floor0 {
+        Ok(Floor::Zero(Box::new(Floor0 {
             setup,
             is_unused: false,
             amplitude: 0,
             coeffs: [0.0; 256],
-        }))
+        })))
     }
 
     fn read_setup(
@@ -204,7 +230,7 @@ impl Floor0 {
     }
 }
 
-impl Floor for Floor0 {
+impl Floor0 {
     fn read_channel(
         &mut self,
         bs: &mut BitReaderRtl<'_>,
@@ -268,10 +294,6 @@ impl Floor for Floor0 {
         self.is_unused = self.amplitude == 0;
 
         Ok(())
-    }
-
-    fn is_unused(&self) -> bool {
-        self.is_unused
     }
 
     fn synthesis(&mut self, bs_exp: u8, floor: &mut [f32]) -> Result<()> {
@@ -425,31 +447,42 @@ struct Floor1Setup {
     floor1_x_list: Vec<u32>,
     // Precomputed x-list sort order.
     floor1_x_list_sort_order: Vec<u8>,
-    // Precomputed x-list neighbours.
-    floor1_x_list_neighbors: Vec<(usize, usize)>,
+    // Precomputed x-list neighbours, starting from the third element.
+    floor1_x_list_neighbors: Vec<Neighbors>,
 }
+
+/// The closest elements to both sides of an x-list element among those before it.
+#[derive(Debug)]
+struct Neighbors {
+    low: u8,
+    high: u8,
+    /// Where the element is from low to high, in units of 2^-40. Rounding up makes products with
+    /// any difference of two floor values exact after rounding down.
+    position: u64,
+}
+
+/// The most elements of an x-list.
+const MAX_X_LIST: usize = 65;
 
 #[derive(Debug)]
 pub struct Floor1 {
     setup: Floor1Setup,
     is_unused: bool,
-    floor_y: Vec<u32>,
-    floor_final_y: Vec<i32>,
-    floor_step2_flag: Vec<bool>,
+    floor_y: [u32; MAX_X_LIST],
+    floor_final_y: [i32; MAX_X_LIST],
+    floor_step2_flag: [bool; MAX_X_LIST],
 }
 
 impl Floor1 {
-    pub fn try_read(bs: &mut BitReaderRtl<'_>, max_codebook: u8) -> Result<Box<dyn Floor>> {
+    pub fn try_read(bs: &mut BitReaderRtl<'_>, max_codebook: u8) -> Result<Floor> {
         let setup = Self::read_setup(bs, max_codebook)?;
 
-        let x_list_len = setup.floor1_x_list.len();
-
-        Ok(Box::new(Floor1 {
+        Ok(Floor::One(Floor1 {
             setup,
             is_unused: false,
-            floor_y: vec![0; x_list_len],
-            floor_final_y: vec![0; x_list_len],
-            floor_step2_flag: vec![false; x_list_len],
+            floor_y: [0; MAX_X_LIST],
+            floor_final_y: [0; MAX_X_LIST],
+            floor_step2_flag: [false; MAX_X_LIST],
         }))
     }
 
@@ -515,8 +548,7 @@ impl Floor1 {
 
         let rangebits = bs.read_bits_leq32(4)?;
 
-        let mut floor1_x_list = Vec::new();
-        let mut floor1_x_list_unique = HashSet::new();
+        let mut floor1_x_list = Vec::with_capacity(MAX_X_LIST);
 
         floor1_x_list.push(0);
         floor1_x_list.push(1 << rangebits);
@@ -525,7 +557,7 @@ impl Floor1 {
             let class = &floor1_classes[class_idx as usize];
 
             // No more than 65 elements are allowed.
-            if floor1_x_list.len() + usize::from(class.dimensions) > 65 {
+            if floor1_x_list.len() + usize::from(class.dimensions) > MAX_X_LIST {
                 return decode_error("vorbis: floor1, x_list too long");
             }
 
@@ -533,7 +565,7 @@ impl Floor1 {
                 let x = bs.read_bits_leq32(rangebits)?;
 
                 // All elements in the x list must be unique.
-                if !floor1_x_list_unique.insert(x) {
+                if floor1_x_list[2..].contains(&x) {
                     return decode_error("vorbis: floor1, x_list is not unique");
                 }
 
@@ -546,8 +578,16 @@ impl Floor1 {
 
         // Precompute neighbors.
         for i in 0..floor1_x_list.len() {
-            floor1_x_list_neighbors.push(find_neighbors(&floor1_x_list, i));
             floor1_x_list_sort_order.push(i as u8);
+            if i >= 2 {
+                let (low, high) = find_neighbors(&floor1_x_list, i);
+                let [x0, x1, x] = [low, high, i].map(|i| u64::from(floor1_x_list[i]));
+                floor1_x_list_neighbors.push(Neighbors {
+                    low: low as u8,
+                    high: high as u8,
+                    position: ((x - x0) << 40).div_ceil(x1 - x0),
+                });
+            }
         }
 
         // Precompute sort-order.
@@ -566,6 +606,7 @@ impl Floor1 {
         Ok(floor_type1)
     }
 
+    #[inline(always)]
     fn synthesis_step1(&mut self) {
         // Step 1.
         let range = get_range(self.setup.floor1_multiplier);
@@ -576,64 +617,49 @@ impl Floor1 {
         self.floor_final_y[0] = self.floor_y[0] as i32;
         self.floor_final_y[1] = self.floor_y[1] as i32;
 
-        for i in 2..self.setup.floor1_x_list.len() {
-            // Find the neighbours.
-            let (low_neighbor_offset, high_neighbor_offset) = self.setup.floor1_x_list_neighbors[i];
-
-            let predicted = render_point(
-                self.setup.floor1_x_list[low_neighbor_offset],
-                self.floor_final_y[low_neighbor_offset],
-                self.setup.floor1_x_list[high_neighbor_offset],
-                self.floor_final_y[high_neighbor_offset],
-                self.setup.floor1_x_list[i],
-            );
+        for (i, near) in (2..).zip(&self.setup.floor1_x_list_neighbors) {
+            let (low, high) = (usize::from(near.low), usize::from(near.high));
+            let (y0, y1) = (self.floor_final_y[low], self.floor_final_y[high]);
+            let rise = (u64::from(y0.abs_diff(y1)) * near.position) >> 40;
+            let predicted = if y1 < y0 {
+                y0 - rise as i32
+            } else {
+                y0 + rise as i32
+            };
 
             let val = self.floor_y[i] as i32;
             let highroom = range as i32 - predicted;
             let lowroom = predicted;
+            let is_used = val != 0;
 
-            if val != 0 {
-                let room = 2 * if highroom < lowroom {
-                    highroom
-                } else {
-                    lowroom
-                };
-
-                self.floor_step2_flag[low_neighbor_offset] = true;
-                self.floor_step2_flag[high_neighbor_offset] = true;
-                self.floor_step2_flag[i] = true;
-
-                self.floor_final_y[i] = if val >= room {
-                    if highroom > lowroom {
-                        val - lowroom + predicted
-                    } else {
-                        predicted - val + highroom - 1
-                    }
-                } else {
-                    // If val is odd.
-                    if val & 1 == 1 {
-                        predicted - ((val + 1) / 2)
-                    } else {
-                        // If val is even.
-                        predicted + (val / 2)
-                    }
-                }
+            // Values alternate around the prediction while there is room on both sides of it.
+            let around = predicted + ((val >> 1) ^ -(val & 1));
+            let beyond = if highroom > lowroom {
+                val
             } else {
-                self.floor_step2_flag[i] = false;
-                self.floor_final_y[i] = predicted;
-            }
+                range as i32 - val - 1
+            };
+            let y = if val >= 2 * highroom.min(lowroom) {
+                beyond
+            } else {
+                around
+            };
+
+            self.floor_step2_flag[low] |= is_used;
+            self.floor_step2_flag[high] |= is_used;
+            self.floor_step2_flag[i] = is_used;
+            self.floor_final_y[i] = if is_used { y } else { predicted };
         }
     }
 
+    #[inline(always)]
     fn synthesis_step2(&mut self, n: u32, floor: &mut [f32]) {
         let multiplier = self.setup.floor1_multiplier as i32;
 
-        let floor_final_y0 = self.floor_final_y[self.setup.floor1_x_list_sort_order[0] as usize];
+        let y = |i: usize| (self.floor_final_y[i] * multiplier).clamp(0, 255) as u8;
 
-        let mut hx = 0;
-        let mut hy = 0;
         let mut lx = 0;
-        let mut ly = (floor_final_y0 * multiplier).clamp(0, 255);
+        let mut ly = y(self.setup.floor1_x_list_sort_order[0] as usize);
 
         // Iterate in sort-order.
         for i in self.setup.floor1_x_list_sort_order[1..]
@@ -641,8 +667,8 @@ impl Floor1 {
             .map(|i| *i as usize)
         {
             if self.floor_step2_flag[i] {
-                hy = (self.floor_final_y[i] * multiplier).clamp(0, 255);
-                hx = self.setup.floor1_x_list[i];
+                let hx = self.setup.floor1_x_list[i];
+                let hy = y(i);
 
                 render_line(lx, ly, hx, hy, n as usize, floor);
 
@@ -651,13 +677,14 @@ impl Floor1 {
             }
         }
 
-        if hx < n {
-            render_line(hx, hy, n, hy, n as usize, floor);
+        if lx < n {
+            render_line(lx, ly, n, ly, n as usize, floor);
         }
     }
 }
 
-impl Floor for Floor1 {
+impl Floor1 {
+    #[inline(always)]
     fn read_channel(
         &mut self,
         bs: &mut BitReaderRtl<'_>,
@@ -724,10 +751,7 @@ impl Floor for Floor1 {
         Ok(())
     }
 
-    fn is_unused(&self) -> bool {
-        self.is_unused
-    }
-
+    #[inline(always)]
     fn synthesis(&mut self, bs_exp: u8, floor: &mut [f32]) -> Result<()> {
         debug_assert!(!self.is_unused);
         self.synthesis_step1();
@@ -775,57 +799,27 @@ fn find_neighbors(vec: &[u32], x: usize) -> (usize, usize) {
     res
 }
 
+/// Draws the line from `(x0, y0)` up to, and not including, `(x1, y1)` into the first `n` values.
+///
+/// The error term of the specification amounts to `y0 +- floor(|y1 - y0| * i / (x1 - x0))`. Keep
+/// that in fixed point, with the table index in the top 8 bits. The bias of the slope makes up for
+/// rounding down, and is far too small to reach the next step within the 4096 values of a block.
 #[inline(always)]
-fn render_point(x0: u32, y0: i32, x1: u32, y1: i32, x: u32) -> i32 {
-    let dy = y1 - y0;
-    let adx = x1 - x0;
-    let err = dy.unsigned_abs() * (x - x0);
-    let off = err / adx;
-    if dy < 0 {
-        y0 - off as i32
+fn render_line(x0: u32, y0: u8, x1: u32, y1: u8, n: usize, v: &mut [f32]) {
+    const ONE: u64 = 1 << 56;
+    let Some(v) = v.get_mut(x0 as usize..min(n, x1 as usize)) else {
+        return;
+    };
+    let slope = f64::from(y0.abs_diff(y1)) * ONE as f64 / f64::from(x1 - x0);
+    let slope = (slope as i64 as u64).wrapping_add(4096);
+    let start = u64::from(y0) * ONE;
+    let (mut y, step) = if y1 < y0 {
+        (start | (ONE - 1), slope.wrapping_neg())
     } else {
-        y0 + off as i32
-    }
-}
-
-#[inline(always)]
-fn render_line(x0: u32, y0: i32, x1: u32, y1: i32, n: usize, v: &mut [f32]) {
-    if x0 as usize >= n {
-        return;
-    }
-
-    let dy = y1 - y0;
-    let adx = (x1 - x0) as i32;
-
-    let base = dy / adx;
-
-    let mut y = y0;
-
-    let sy = if dy < 0 { base - 1 } else { base + 1 };
-
-    let ady = dy.abs() - base.abs() * adx;
-
-    v[x0 as usize] = FLOOR1_INVERSE_DB_TABLE[y as usize];
-
-    let mut err = 0;
-
-    let x_begin = x0 as usize + 1;
-    let x_end = min(n, x1 as usize);
-
-    if x_begin > x_end {
-        return;
-    }
-
-    for v in v[x_begin..x_end].iter_mut() {
-        err += ady;
-
-        y += if err >= adx {
-            err -= adx;
-            sy
-        } else {
-            base
-        };
-
-        *v = FLOOR1_INVERSE_DB_TABLE[y as usize];
+        (start, slope)
+    };
+    for v in v {
+        *v = FLOOR1_INVERSE_DB_TABLE[(y >> 56) as usize];
+        y = y.wrapping_add(step);
     }
 }
