@@ -994,11 +994,15 @@ impl Spectrum {
                 let power = _mm256_fmadd_pd(re, re, _mm256_mul_pd(im, im));
                 _mm256_add_pd(power, _mm256_set1_pd(super::bias::EPS))
             };
+            // The first bin sums all samples, so it is only finite if they are, and
+            // then no power can overflow. EPS keeps them all above zero.
+            let regular = lanes(power(self.bins[0])).iter().all(|x| x.is_finite());
             match out {
                 Output::Spectrogram(out) => {
                     let bins = &self.bins[..out.len() / cols];
                     log2_rows(
                         bins.len(),
+                        regular,
                         |r| power(bins[r]),
                         |r, v| {
                             let start = r * cols + col;
@@ -1023,6 +1027,7 @@ impl Spectrum {
                     if acc.is_empty() && delta.is_empty() {
                         log2_rows(
                             bins.len(),
+                            regular,
                             |r| power(bins[r]),
                             |r, v| {
                                 weigh(r, v);
@@ -1031,6 +1036,7 @@ impl Spectrum {
                     } else {
                         log2_rows(
                             bins.len(),
+                            regular,
                             |r| power(bins[r]),
                             |r, v| {
                                 let row = lanes(weigh(r, v));

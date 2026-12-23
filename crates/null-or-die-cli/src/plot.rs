@@ -1,6 +1,6 @@
 use std::fs;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::Write;
 use std::path::Path;
 
 use crate::json::Value;
@@ -113,84 +113,73 @@ fn draw_vline(image: &mut [u8], width: u32, height: u32, x: u32, rgba: [u8; 4]) 
     }
 }
 
+/// The PNG files of one estimate's plots, which do not depend on the chart.
+pub struct PlotImages([Vec<u8>; 3]);
+const PLOT_NAMES: [&str; 3] = ["freqdomain", "beatdigest", "postkernel"];
+
 pub fn write_nine_or_null_plots(
     report_dir: &Path,
     stem: &str,
-    plot: &BiasPlotData,
-) -> Result<(), String> {
-    write_nine_or_null_plots_oriented(report_dir, stem, plot, GraphOrientation::Vertical)
-}
-
-pub fn write_nine_or_null_plots_oriented(
-    report_dir: &Path,
-    stem: &str,
-    plot: &BiasPlotData,
-    orientation: GraphOrientation,
+    images: &PlotImages,
 ) -> Result<(), String> {
     if stem.trim().is_empty() {
         return Err("plot stem is empty".to_string());
     }
+    fs::create_dir_all(report_dir)
+        .map_err(|e| format!("create plot dir {} failed: {e}", report_dir.display()))?;
+    for (name, png) in PLOT_NAMES.iter().zip(&images.0) {
+        write_png(&report_dir.join(format!("bias-{name}-{stem}.png")), png)?;
+    }
+    Ok(())
+}
+
+pub fn encode_plots(
+    plot: &BiasPlotData,
+    orientation: GraphOrientation,
+) -> Result<PlotImages, String> {
     if plot.cols == 0 {
         return Err("plot has zero columns".to_string());
     }
-    fs::create_dir_all(report_dir)
-        .map_err(|e| format!("create plot dir {} failed: {e}", report_dir.display()))?;
     let dims = (600_u32, 600_u32);
-    let freq_path = report_dir.join(format!("bias-freqdomain-{stem}.png"));
-    write_heat_plot(
-        &freq_path,
-        plot.freq_domain.as_slice(),
-        plot.freq_rows,
-        plot.cols,
-        plot.times_ms.as_slice(),
-        plot.freqs_khz.as_slice(),
-        plot.convolution.as_slice(),
-        plot.edge_discard,
-        plot.bias_ms,
-        None,
-        dims,
-        orientation,
-    )?;
-    let digest_path = report_dir.join(format!("bias-beatdigest-{stem}.png"));
-    write_heat_plot(
-        &digest_path,
-        plot.beat_digest.as_slice(),
-        plot.digest_rows,
-        plot.cols,
-        plot.times_ms.as_slice(),
-        plot.beat_indices.as_slice(),
-        plot.convolution.as_slice(),
-        plot.edge_discard,
-        plot.bias_ms,
-        Some((10.0, 90.0)),
-        dims,
-        orientation,
-    )?;
-    let post_path = report_dir.join(format!("bias-postkernel-{stem}.png"));
-    let post_y = if plot.post_target == KernelTarget::Accumulator {
-        plot.freqs_khz.as_slice()
-    } else {
-        plot.beat_indices.as_slice()
+    let mut image = vec![0u8; dims.0 as usize * dims.1 as usize * 4];
+    let mut encode = |matrix: &[f64], rows, y_axis: &[f64], clim_pct| {
+        draw_heat_plot(
+            &mut image,
+            matrix,
+            rows,
+            plot.cols,
+            &plot.times_ms,
+            y_axis,
+            &plot.convolution,
+            plot.edge_discard,
+            plot.bias_ms,
+            clim_pct,
+            dims,
+            orientation,
+        )?;
+        Ok::<_, String>(crate::png::encode(dims.0, dims.1, &image))
     };
-    write_heat_plot(
-        &post_path,
-        plot.post_kernel.as_slice(),
-        plot.post_rows,
-        plot.cols,
-        plot.times_ms.as_slice(),
-        post_y,
-        plot.convolution.as_slice(),
-        plot.edge_discard,
-        plot.bias_ms,
-        Some((3.0, 97.0)),
-        dims,
-        orientation,
-    )
+    let post_y = if plot.post_target == KernelTarget::Accumulator {
+        &plot.freqs_khz
+    } else {
+        &plot.beat_indices
+    };
+    Ok(PlotImages([
+        encode(&plot.freq_domain, plot.freq_rows, &plot.freqs_khz, None)?,
+        encode(
+            &plot.beat_digest,
+            plot.digest_rows,
+            &plot.beat_indices,
+            Some((10.0, 90.0)),
+        )?,
+        encode(&plot.post_kernel, plot.post_rows, post_y, Some((3.0, 97.0)))?,
+    ]))
 }
 
+/// Overwrites all of `image`.
 #[allow(clippy::too_many_arguments)]
-fn write_heat_plot(
-    out_path: &Path,
+fn draw_heat_plot(
+    image: &mut [u8],
     matrix: &[f64],
     rows: usize,
     cols: usize,
@@ -229,33 +218,39 @@ fn write_heat_plot(
     let (width, height) = dims;
     let (z_lo, z_hi) = value_range(matrix, clim_pct);
     let (y_lo, y_hi) = axis_minmax(y_axis);
-    let mut image = vec![0u8; (width as usize) * (height as usize) * 4];
-    for py in 0..height {
-        for px in 0..width {
-            let (row, col) = if orientation == GraphOrientation::Vertical {
-                (
-                    (((height - 1 - py) as usize) * rows / height as usize).min(rows - 1),
-                    ((px as usize) * cols / width as usize).min(cols - 1),
-                )
-            } else {
-                (
-                    ((px as usize) * rows / width as usize).min(rows - 1),
-                    (((height - 1 - py) as usize) * cols / height as usize).min(cols - 1),
-                )
-            };
-            let val = matrix[row * cols + col];
-            let t = norm01(val, z_lo, z_hi);
-            let rgb = viridis(t);
-            let idx = ((py * width + px) * 4) as usize;
-            image[idx] = rgb[0];
-            image[idx + 1] = rgb[1];
-            image[idx + 2] = rgb[2];
-            image[idx + 3] = 255;
+    // Each line of pixels shows a row of the matrix, or a column if horizontal.
+    // Neighboring lines and pixels often repeat a cell, so color it only once.
+    let vertical = orientation == GraphOrientation::Vertical;
+    let (lines, cells) = if vertical { (rows, cols) } else { (cols, rows) };
+    let stride = width as usize * 4;
+    let mut previous = None;
+    for py in 0..height as usize {
+        let line = ((height as usize - 1 - py) * lines / height as usize).min(lines - 1);
+        let (done, rest) = image.split_at_mut(py * stride);
+        let pixels = &mut rest[..stride];
+        if previous == Some(line) {
+            pixels.copy_from_slice(&done[done.len() - stride..]);
+            continue;
+        }
+        previous = Some(line);
+        let (mut colored, mut rgba) = (usize::MAX, [0; 4]);
+        for (px, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let cell = (px * cells / width as usize).min(cells - 1);
+            if cell != colored {
+                let index = if vertical {
+                    line * cols + cell
+                } else {
+                    cell * cols + line
+                };
+                let [r, g, b] = viridis(norm01(matrix[index], z_lo, z_hi));
+                (colored, rgba) = (cell, [r, g, b, 255]);
+            }
+            *pixel = rgba;
         }
     }
     if orientation == GraphOrientation::Vertical {
         let red_x = time_to_px(bias_ms, times_ms, width);
-        draw_vline(&mut image, width, height, red_x, [220, 20, 20, 255]);
+        draw_vline(image, width, height, red_x, [220, 20, 20, 255]);
     } else {
         let red_y = y_to_px(
             bias_ms,
@@ -263,10 +258,10 @@ fn write_heat_plot(
             *times_ms.last().unwrap_or(&times_ms[0]),
             height,
         );
-        draw_hline(&mut image, width, height, red_y, [220, 20, 20, 255]);
+        draw_hline(image, width, height, red_y, [220, 20, 20, 255]);
     }
     draw_conv_line(
-        &mut image,
+        image,
         width,
         height,
         times_ms,
@@ -276,7 +271,7 @@ fn write_heat_plot(
         edge_discard,
         orientation,
     );
-    write_rgba_png(out_path, width, height, &image)
+    Ok(())
 }
 
 fn value_range(values: &[f64], pct: Option<(f64, f64)>) -> (f64, f64) {
@@ -284,8 +279,9 @@ fn value_range(values: &[f64], pct: Option<(f64, f64)>) -> (f64, f64) {
         return (0.0, 1.0);
     }
     if let Some((lo, hi)) = pct {
-        let v_lo = percentile(values, lo);
-        let v_hi = percentile(values, hi);
+        let mut scratch = values.to_vec();
+        let v_lo = percentile(&mut scratch, lo);
+        let v_hi = percentile(&mut scratch, hi);
         if v_hi > v_lo {
             return (v_lo, v_hi);
         }
@@ -453,22 +449,21 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a * (1.0 - t) + b * t
 }
 
-fn percentile(values: &[f64], p: f64) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let rank = (p / 100.0) * (sorted.len() - 1) as f64;
+/// Reorders `values` instead of sorting all of them.
+fn percentile(values: &mut [f64], p: f64) -> f64 {
+    let rank = (p / 100.0) * (values.len() - 1) as f64;
     let lo = rank.floor() as usize;
     let hi = rank.ceil() as usize;
+    let (_, &mut at_lo, above) = values.select_nth_unstable_by(lo, f64::total_cmp);
     if lo == hi {
-        sorted[lo]
+        at_lo
     } else {
-        lerp(sorted[lo], sorted[hi], rank - lo as f64)
+        let at_hi = above
+            .iter()
+            .copied()
+            .min_by(f64::total_cmp)
+            .unwrap_or(at_lo);
+        lerp(at_lo, at_hi, rank - lo as f64)
     }
 }
 
@@ -496,7 +491,12 @@ fn viridis(t: f64) -> [u8; 3] {
 }
 
 fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-    let file = File::create(path).map_err(|e| format!("create {} failed: {e}", path.display()))?;
-    crate::png::write(BufWriter::new(file), width, height, rgba)
+    write_png(path, &crate::png::encode(width, height, rgba))
+}
+
+fn write_png(path: &Path, png: &[u8]) -> Result<(), String> {
+    let mut file =
+        File::create(path).map_err(|e| format!("create {} failed: {e}", path.display()))?;
+    file.write_all(png)
         .map_err(|e| format!("png write {} failed: {e}", path.display()))
 }

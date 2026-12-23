@@ -173,6 +173,29 @@ pub fn inspect_simfile(simfile_path: &Path) -> Result<Vec<SyncChartMeta>, String
     Ok(out)
 }
 
+/// The first chart before `index` whose beats fall on the same times, bit for
+/// bit. With the same audio and settings, both have the same estimate. Most
+/// songs have one timing for all charts. Speeds, scrolls and fakes do not move
+/// beats, and may differ.
+pub fn earlier_chart_with_same_beats(charts: &[rssp::ChartSummary], index: usize) -> Option<usize> {
+    fn same(a: &[(f32, f32)], b: &[(f32, f32)]) -> bool {
+        let bits = |&(beat, value): &(f32, f32)| (beat.to_bits(), value.to_bits());
+        a.iter().map(bits).eq(b.iter().map(bits))
+    }
+    let chart = &charts[index];
+    let a = &chart.timing_segments;
+    charts[..index].iter().position(|other| {
+        let b = &other.timing_segments;
+        chart.chart_offset_seconds.to_bits() == other.chart_offset_seconds.to_bits()
+            && (std::sync::Arc::ptr_eq(a, b)
+                || (a.beat0_offset_adjust.to_bits() == b.beat0_offset_adjust.to_bits()
+                    && same(&a.bpms, &b.bpms)
+                    && same(&a.stops, &b.stops)
+                    && same(&a.delays, &b.delays)
+                    && same(&a.warps, &b.warps)))
+    })
+}
+
 fn timing_for_chart(chart: &rssp::ChartSummary) -> rssp::timing::TimingData {
     rssp::timing::timing_data_from_segments(chart.chart_offset_seconds, 0.0, &chart.timing_segments)
 }
@@ -334,5 +357,58 @@ pub fn sync_options() -> AnalysisOptions {
         compute_tech_counts: false,
         compute_pattern_counts: false,
         ..AnalysisOptions::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charts_share_beats_unless_their_timing_moves_them() {
+        let own = |offset, bpms, stops, scrolls| {
+            format!(
+                "#OFFSET:{offset};\n#BPMS:{bpms};\n#STOPS:{stops};\n#DELAYS:;\n#WARPS:;\n\
+                 #SPEEDS:0.000=1.000=0.000=0;\n#SCROLLS:{scrolls};\n#FAKES:;\n"
+            )
+        };
+        let timings = [
+            String::new(),
+            own("0.030", "0.000=140.000", "4.000=0.100", "0.000=1.000"),
+            String::new(),
+            own("0.030", "0.000=140.000", "4.000=0.100", "0.000=0.500"),
+            own("0.031", "0.000=140.000", "4.000=0.100", "0.000=1.000"),
+            own("0.030", "0.000=140.500", "4.000=0.100", "0.000=1.000"),
+            own("0.030", "0.000=140.000", "4.000=0.101", "0.000=1.000"),
+        ];
+        let mut ssc =
+            "#VERSION:0.83;\n#TITLE:t;\n#MUSIC:t.ogg;\n#OFFSET:0.000;\n#BPMS:0.000=120.000;\n"
+                .to_string();
+        for timing in &timings {
+            ssc += &format!(
+                "#NOTEDATA:;\n#STEPSTYPE:dance-single;\n#DIFFICULTY:Edit;\n#METER:1;\n{timing}\
+                 #NOTES:\n1000\n0100\n0010\n0001\n;\n"
+            );
+        }
+        let charts = analyze(ssc.as_bytes(), "ssc", &sync_options())
+            .unwrap()
+            .charts;
+        assert_eq!(charts.len(), timings.len());
+        let shared: Vec<_> = (0..charts.len())
+            .map(|i| earlier_chart_with_same_beats(&charts, i))
+            .collect();
+        assert_eq!(shared, [None, None, Some(0), Some(1), None, None, None]);
+
+        // Sharing is only correct for the same times, and only skipped for others.
+        let times = |chart| -> Vec<u64> {
+            let timing = timing_for_chart(chart);
+            (0..64)
+                .map(|beat| rssp::timing::get_time_for_beat(&timing, f64::from(beat)).to_bits())
+                .collect()
+        };
+        for (i, a) in charts.iter().enumerate() {
+            let first = charts[..i].iter().position(|b| times(a) == times(b));
+            assert_eq!(first, shared[i], "chart {i}");
+        }
     }
 }

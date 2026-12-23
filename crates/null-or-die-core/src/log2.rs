@@ -1,11 +1,11 @@
 //! Four-lane log2 of the spectrum's power, bit-identical to the UCRT's log2.
 //!
 //! The scalar call took two thirds of a bias estimate. Its general path is
-//! Tang's table-driven logarithm without fused rounding, so the same steps
-//! run here on four lanes at once. An FMA appears only where the product is
-//! exact. Inputs near one, zero, negative, subnormal and non-finite inputs
-//! use other paths in the UCRT and are passed to the scalar function. Other
-//! platforms' log2 may round differently and is called for every lane.
+//! Tang's table-driven logarithm and its path around one is a series, both
+//! without fused rounding, so the same steps run here on four lanes at once.
+//! An FMA appears only where the product is exact. Zero, negative, subnormal
+//! and non-finite inputs are passed to the scalar function. Other platforms'
+//! log2 may round differently and is called for every lane.
 use std::arch::x86_64::*;
 
 const LOG2E_LEAD: f64 = f64::from_bits(0x3ff7_1544_0000_0000);
@@ -13,12 +13,14 @@ const LOG2E_TAIL: f64 = f64::from_bits(0x3ecb_295c_17f0_bbbe);
 const C1: f64 = f64::from_bits(0x3fb5_5555_5555_5557);
 const C2: f64 = f64::from_bits(0x3f89_9999_9986_5ede);
 const C3: f64 = f64::from_bits(0x3f62_4942_3bd9_4741);
-// High words bounding the UCRT's separate path around one. Excluding the
-// whole last word is conservative, as the scalar function is always right.
-const NEAR_LO: u32 = 0x3fee_0faa;
-const NEAR_HI: u32 = 0x3ff1_082d;
-const MIN_NORMAL: u32 = 0x0010_0000;
-const INFINITE: u32 = 0x7ff0_0000;
+// The bits of the first and the last input of the path around one, and the
+// coefficients of its series.
+const NEAR_FIRST: i64 = 0x3fee_0faa_0000_0000;
+const NEAR_LAST: i64 = 0x3ff1_082c_0000_0000;
+const N1: f64 = f64::from_bits(0x3fb5_5555_5555_54e6);
+const N2: f64 = f64::from_bits(0x3f89_9999_99ba_c6d4);
+const N3: f64 = f64::from_bits(0x3f62_4923_07f1_519f);
+const N4: f64 = f64::from_bits(0x3f3c_8034_c85d_fff0);
 
 #[repr(align(16))]
 struct Table([[u64; 2]; 65]);
@@ -91,12 +93,6 @@ static LN: Table = Table([
     [0x3fe6_2e42_e000_0000, 0x3e6e_fa39_ef35_793c],
 ]);
 
-#[cold]
-#[inline(never)]
-fn scalar(x: [f64; 4]) -> [f64; 4] {
-    x.map(f64::log2)
-}
-
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 pub(super) fn lanes(x: __m256d) -> [f64; 4] {
@@ -106,24 +102,17 @@ pub(super) fn lanes(x: __m256d) -> [f64; 4] {
     out
 }
 
-/// Sign bits of the lanes that need the scalar function.
+/// All bits of the lanes that the path around one is for.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn special(x: __m256d) -> __m256d {
-    let word = |v: u32| _mm256_set1_epi32(v as i32);
-    const SIGN: u32 = 1 << 31;
-    let bits = _mm256_castpd_si256(x);
-    // Unsigned range checks on the high words. Only sign bits of the
-    // 64-bit lanes are tested, so the low words do not matter.
-    let near = _mm256_cmpgt_epi32(
-        word((NEAR_HI - NEAR_LO).wrapping_add(SIGN)),
-        _mm256_add_epi32(bits, word(SIGN.wrapping_sub(NEAR_LO))),
+fn is_near_one(x: __m256d) -> __m256d {
+    // An unsigned range check, by moving the range to the lowest integers.
+    let from_first = _mm256_add_epi64(
+        _mm256_castpd_si256(x),
+        _mm256_set1_epi64x(i64::MIN.wrapping_sub(NEAR_FIRST)),
     );
-    let odd = _mm256_cmpgt_epi32(
-        _mm256_add_epi32(bits, word(SIGN.wrapping_sub(MIN_NORMAL))),
-        word((INFINITE - MIN_NORMAL - 1).wrapping_add(SIGN)),
-    );
-    _mm256_castsi256_pd(_mm256_or_si256(near, odd))
+    let end = _mm256_set1_epi64x(i64::MIN + (NEAR_LAST - NEAR_FIRST + 1));
+    _mm256_castsi256_pd(_mm256_cmpgt_epi64(end, from_first))
 }
 
 #[derive(Clone, Copy)]
@@ -199,60 +188,89 @@ fn finish(Reduced { exponent, u, row }: Reduced) -> __m256d {
     _mm256_add_pd(_mm256_fmadd_pd(ln_lead, set(LOG2E_LEAD), exponent), tail)
 }
 
-/// Pass log2 of `input(i)` to `output(i, _)` for i in 0..n, in order.
+/// log2 of the lanes that is_near_one selects, from the series of
+/// ln(1 + r) = ln((1 + u / 2) / (1 - u / 2)) with u = 2r / (2 + r).
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn near_one(x: __m256d) -> __m256d {
+    let set = _mm256_set1_pd;
+    let (add, sub, mul) = (_mm256_add_pd, _mm256_sub_pd, _mm256_mul_pd);
+    let r = sub(x, set(1.0));
+    let half = _mm256_div_pd(r, add(set(2.0), r));
+    let correction = mul(r, half);
+    let u = add(half, half);
+    let v = mul(u, u);
+    let p = add(set(N3), mul(v, set(N4)));
+    let p = add(set(N1), mul(v, add(set(N2), mul(v, p))));
+    let r2 = sub(mul(mul(u, v), p), correction);
+    let r1 = _mm256_and_pd(r, _mm256_castsi256_pd(_mm256_set1_epi64x(-1 << 32)));
+    let r2 = add(r2, sub(r, r1));
+    let tail = add(
+        add(mul(r2, set(LOG2E_TAIL)), mul(r1, set(LOG2E_TAIL))),
+        mul(r2, set(LOG2E_LEAD)),
+    );
+    add(mul(r1, set(LOG2E_LEAD)), tail)
+}
+
+/// Pass log2 of `input(i)` to `output(i, _)` for i in 0..n, in order. If
+/// `regular`, all inputs have to be positive, normal and finite.
 ///
 /// Reducing a few rows before finishing them keeps the division's latency
-/// out of the way of the polynomials.
+/// out of the way of the polynomials. Rows of a real spectrum cross one often
+/// but not predictably, so only computing those again takes a branch.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 pub(super) fn log2_rows(
     n: usize,
+    regular: bool,
     input: impl Fn(usize) -> __m256d,
     mut output: impl FnMut(usize, __m256d),
 ) {
-    let by_lane = |x| {
-        let [a, b, c, d] = scalar(lanes(x));
-        _mm256_set_pd(d, c, b, a)
-    };
-    if !cfg!(all(target_os = "windows", target_env = "msvc")) {
+    if !(regular && cfg!(all(target_os = "windows", target_env = "msvc"))) {
         for i in 0..n {
-            output(i, by_lane(input(i)));
+            let [a, b, c, d] = lanes(input(i)).map(f64::log2);
+            output(i, _mm256_set_pd(d, c, b, a));
         }
         return;
     }
-    const ROWS: usize = 8;
+    const ROWS: usize = 16;
     let zero = _mm256_setzero_pd();
     let mut reduced = [Reduced {
         exponent: zero,
         u: zero,
         row: _mm256_setzero_si256(),
     }; ROWS];
+    let mut logs = [zero; ROWS];
     let mut start = 0;
     while start < n {
         let count = (n - start).min(ROWS);
-        let mut any = zero;
-        for (i, row) in reduced[..count].iter_mut().enumerate() {
-            let x = input(start + i);
-            any = _mm256_or_pd(any, special(x));
-            *row = reduce(x);
+        // The lanes around one: a byte for two rows, with two bits of the
+        // first, two of the second, and the upper lanes in the same way.
+        let mut near = 0u64;
+        for pair in 0..count.div_ceil(2) {
+            // Without a second row, repeat the first.
+            let rows = [2 * pair, (2 * pair + 1).min(count - 1)];
+            let x = rows.map(|i| input(start + i));
+            let [a, b] = x.map(|x| _mm256_castpd_si256(is_near_one(x)));
+            let lanes = _mm256_castsi256_ps(_mm256_packs_epi32(a, b));
+            near |= u64::from(_mm256_movemask_ps(lanes) as u8) << (8 * pair);
+            for (i, x) in rows.into_iter().zip(x) {
+                reduced[i] = reduce(x);
+            }
         }
-        if _mm256_testz_pd(any, any) != 0 {
-            for (i, &row) in reduced[..count].iter().enumerate() {
-                output(start + i, finish(row));
-            }
-        } else {
-            for (i, &row) in reduced[..count].iter().enumerate() {
-                let x = input(start + i);
-                let other = special(x);
-                output(
-                    start + i,
-                    if _mm256_testz_pd(other, other) != 0 {
-                        finish(row)
-                    } else {
-                        by_lane(x)
-                    },
-                );
-            }
+        for (log, &row) in logs.iter_mut().zip(&reduced[..count]) {
+            *log = finish(row);
+        }
+        while near != 0 {
+            // The lowest bit that the row can have, and all four of them.
+            let bit = near.trailing_zeros() & !5;
+            near &= !(0x33 << bit);
+            let i = ((bit / 8 * 2 + bit / 2 % 2) as usize).min(count - 1);
+            let x = input(start + i);
+            logs[i] = _mm256_blendv_pd(logs[i], near_one(x), is_near_one(x));
+        }
+        for (i, &log) in logs[..count].iter().enumerate() {
+            output(start + i, log);
         }
         start += count;
     }
@@ -265,8 +283,10 @@ mod tests {
     #[target_feature(enable = "avx2,fma")]
     fn compare(rows: &[[f64; 4]]) {
         let mut next = 0;
+        let regular = rows.as_flattened().iter().all(|x| x.is_normal() && *x > 0.);
         log2_rows(
             rows.len(),
+            regular,
             |i| {
                 let [a, b, c, d] = rows[i];
                 _mm256_set_pd(d, c, b, a)
@@ -292,41 +312,48 @@ mod tests {
         if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
             return;
         }
+        let irregular = [
+            [0.0, -0.0, -1.0, f64::NAN],
+            [f64::INFINITY, f64::MAX, f64::MIN_POSITIVE, 5e-324],
+        ];
         let mut rows = Vec::new();
         let mut check = |x| rows.push(x);
-        check([0.0, -0.0, -1.0, f64::NAN]);
-        check([f64::INFINITY, f64::MAX, f64::MIN_POSITIVE, 5e-324]);
         check([1e-9, 0.5, 1.0, 2.0]);
+        check([f64::MIN_POSITIVE, f64::MAX, 1.0, 3.0]);
         // Both sides of every table step and of the path around one.
-        for exponent in [1, 993, 1021, 1022, 1023, 1024, 1060, 2046u64] {
+        for exponent in [2, 993, 1021, 1022, 1023, 1024, 1060, 2045u64] {
             for step in 0..=128 {
                 let edge = (exponent << 52) + (step << 45);
                 check([-2, -1, 0, 1].map(|d| f64::from_bits(edge.wrapping_add_signed(d))));
             }
         }
-        for word in [NEAR_LO, NEAR_HI - 1, NEAR_HI] {
-            let edge = u64::from(word) << 32;
-            check([-1, 0, 1, 2].map(|d| f64::from_bits(edge.wrapping_add_signed(d))));
+        for edge in [NEAR_FIRST, NEAR_LAST, 1f64.to_bits() as i64] {
+            check([-1, 0, 1, 2].map(|d| f64::from_bits((edge + d) as u64)));
         }
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        for i in 0..1_000_000 {
+        for i in 0..1_000_000u64 {
             check(std::array::from_fn(|_| {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
-                // Alternate between any positive input and the usual powers.
-                f64::from_bits(if i % 2 == 0 {
-                    x >> 1
-                } else {
-                    (x & 0x000f_ffff_ffff_ffff) | ((993 + (x >> 58)) << 52)
+                // Alternate between any regular input, the usual powers, all
+                // of the path around one, and ever closer to one.
+                f64::from_bits(match i % 4 {
+                    0 => (x >> 12) | ((1 + x % 2046) << 52),
+                    1 => (x >> 12) | ((993 + x % 64) << 52),
+                    2 => NEAR_FIRST as u64 + x % (NEAR_LAST - NEAR_FIRST) as u64,
+                    _ => 1f64
+                        .to_bits()
+                        .wrapping_add_signed((x as i64 >> 12) >> (i / 4 % 52)),
                 })
             }));
         }
         // SAFETY: the features have been checked above.
         unsafe {
+            compare(&irregular);
             compare(&rows);
-            // Partial blocks, with and without special rows.
-            for n in 0..20 {
+            // Partial blocks, with and without rows around one.
+            for n in 0..70 {
                 compare(&rows[..n]);
                 compare(&rows[rows.len() - n..]);
             }

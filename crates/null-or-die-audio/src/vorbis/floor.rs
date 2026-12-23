@@ -445,8 +445,8 @@ struct Floor1Setup {
     floor1_multiplier: u8,
     /// X-list.
     floor1_x_list: Vec<u32>,
-    // Precomputed x-list sort order.
-    floor1_x_list_sort_order: Vec<u8>,
+    // Precomputed x-list sort order, of as many elements as that has.
+    floor1_x_list_sort_order: [u8; MAX_X_LIST],
     // Precomputed x-list neighbours, starting from the third element.
     floor1_x_list_neighbors: Vec<Neighbors>,
 }
@@ -574,24 +574,21 @@ impl Floor1 {
         }
 
         let mut floor1_x_list_neighbors = Vec::with_capacity(floor1_x_list.len());
-        let mut floor1_x_list_sort_order = Vec::with_capacity(floor1_x_list.len());
+        let mut floor1_x_list_sort_order: [u8; MAX_X_LIST] = std::array::from_fn(|i| i as u8);
 
         // Precompute neighbors.
-        for i in 0..floor1_x_list.len() {
-            floor1_x_list_sort_order.push(i as u8);
-            if i >= 2 {
-                let (low, high) = find_neighbors(&floor1_x_list, i);
-                let [x0, x1, x] = [low, high, i].map(|i| u64::from(floor1_x_list[i]));
-                floor1_x_list_neighbors.push(Neighbors {
-                    low: low as u8,
-                    high: high as u8,
-                    position: ((x - x0) << 40).div_ceil(x1 - x0),
-                });
-            }
+        for i in 2..floor1_x_list.len() {
+            let (low, high) = find_neighbors(&floor1_x_list, i);
+            let [x0, x1, x] = [low, high, i].map(|i| u64::from(floor1_x_list[i]));
+            floor1_x_list_neighbors.push(Neighbors {
+                low: low as u8,
+                high: high as u8,
+                position: ((x - x0) << 40).div_ceil(x1 - x0),
+            });
         }
 
         // Precompute sort-order.
-        floor1_x_list_sort_order.sort_by_key(|&i| floor1_x_list[i as usize]);
+        floor1_x_list_sort_order[..floor1_x_list.len()].sort_by_key(|&i| floor1_x_list[i as usize]);
 
         let floor_type1 = Floor1Setup {
             floor1_partitions,
@@ -662,7 +659,7 @@ impl Floor1 {
         let mut ly = y(self.setup.floor1_x_list_sort_order[0] as usize);
 
         // Iterate in sort-order.
-        for i in self.setup.floor1_x_list_sort_order[1..]
+        for i in self.setup.floor1_x_list_sort_order[1..self.setup.floor1_x_list.len()]
             .iter()
             .map(|i| *i as usize)
         {

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use null_or_die_rssp::sync_options;
+use null_or_die_rssp::{earlier_chart_with_same_beats, sync_options};
 use rssp::analyze;
 
 use crate::audio::decode_ogg_mono_like_python;
@@ -82,7 +82,11 @@ fn run_once(path: &Path, cfg: &BiasCfg) -> Result<RunSample, String> {
 
     let bias_start = Instant::now();
     let mut bias_rt = BiasRuntime::default();
-    for chart in &summary.charts {
+    for (i, chart) in summary.charts.iter().enumerate() {
+        // Like analyze, estimate every distinct timing once.
+        if earlier_chart_with_same_beats(&summary.charts, i).is_some() {
+            continue;
+        }
         estimate_bias_reuse(
             &decode.mono,
             decode.sample_rate_hz,

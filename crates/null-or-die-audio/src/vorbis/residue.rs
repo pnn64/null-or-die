@@ -53,6 +53,8 @@ pub struct Residue {
     setup: ResidueSetup,
     /// Classifications vector.
     part_classes: Vec<u8>,
+    /// The partitions with vectors in a pass.
+    used_parts: Vec<u32>,
     /// Vector to read interleaved format 2 residuals.
     type2_buf: Vec<f32>,
 }
@@ -68,6 +70,7 @@ impl Residue {
         Ok(Residue {
             setup,
             part_classes: Default::default(),
+            used_parts: Default::default(),
             type2_buf: Default::default(),
         })
     }
@@ -263,6 +266,10 @@ impl Residue {
         // Reserve the type 2 interleave buffer storage, and zero all samples.
         self.prepare_type_2_format_buffer(full_residue_len);
 
+        if self.used_parts.len() < parts_to_read {
+            self.used_parts = vec![0; parts_to_read];
+        }
+
         // If all channels are marked do-not-decode then exit immediately.
         let has_channel_to_decode = residue_channels
             .iter()
@@ -273,49 +280,60 @@ impl Residue {
         }
 
         let part_size = self.setup.residue_partition_size as usize;
+        let part_start = |part: usize| limit_residue_begin + part_size * part;
 
         // Residues may be encoded in up-to 8 passes. Fewer passes may be encoded by prematurely
         // "ending" the packet. This means that an end-of-bitstream error is actually NOT an error.
-        for pass in 0..self.setup.residue_max_pass + 1 {
-            // Iterate over the partitions in batches grouped by classword.
-            for part_first in (0..parts_to_read).step_by(parts_per_classword as usize) {
-                // The class assignments for each partition in the classword group are only
-                // encoded in the first pass.
-                if pass == 0 {
-                    let code = class_book.read_scalar(bs)?;
 
-                    decode_classes(
-                        code,
-                        parts_per_classword,
-                        self.setup.residue_classifications as u32,
-                        self.setup.residue_class_reciprocal,
-                        &mut self.part_classes[part_first..],
-                    );
+        // The class assignments of the partitions are only encoded in the first pass. Iterate over
+        // the partitions in batches grouped by classword.
+        for part_first in (0..parts_to_read).step_by(parts_per_classword as usize) {
+            let code = class_book.read_scalar(bs)?;
+
+            decode_classes(
+                code,
+                parts_per_classword,
+                self.setup.residue_classifications as u32,
+                self.setup.residue_class_reciprocal,
+                &mut self.part_classes[part_first..],
+            );
+
+            // The last partition in this batch of partitions, being careful not to exceed the
+            // total number of partitions.
+            let part_last = min(parts_to_read, part_first + parts_per_classword as usize);
+
+            for part in part_first..part_last {
+                let vq_class = &self.setup.residue_vq_class[self.part_classes[part] as usize];
+
+                if vq_class.is_used(0) {
+                    let vq_book = &codebooks[vq_class.books[0] as usize];
+
+                    // Residue type 2 is implemented in term of type 1.
+                    vq_book
+                        .add_vectors(bs, &mut self.type2_buf[part_start(part)..][..part_size])?;
                 }
-
-                // The last partition in this batch of partitions, being careful not to exceed the
-                // total number of partitions.
-                let part_last = min(parts_to_read, part_first + parts_per_classword as usize);
-
-                // Iterate over all partitions belonging to the current classword group.
-                for part in part_first..part_last {
-                    let vq_class = &self.setup.residue_vq_class[self.part_classes[part] as usize];
-
-                    if vq_class.is_used(pass) {
-                        let vq_book = &codebooks[vq_class.books[pass] as usize];
-
-                        let part_start = limit_residue_begin + part_size * part;
-
-                        // Residue type 2 is implemented in term of type 1.
-                        vq_book.add_vectors(
-                            bs,
-                            &mut self.type2_buf[part_start..part_start + part_size],
-                        )?;
-                    }
-                }
-                // End of partition batch iteration.
             }
-            // End of pass iteration.
+        }
+
+        for pass in 1..self.setup.residue_max_pass + 1 {
+            // Which partitions use a pass is hard to predict, so collect them without branches.
+            let mut used = 0;
+
+            for (part, &class) in (0..).zip(&self.part_classes[..parts_to_read]) {
+                self.used_parts[used] = part;
+                used += usize::from(self.setup.residue_vq_class[class as usize].is_used(pass));
+            }
+
+            for &part in &self.used_parts[..used] {
+                let vq_class =
+                    &self.setup.residue_vq_class[self.part_classes[part as usize] as usize];
+                let vq_book = &codebooks[vq_class.books[pass] as usize];
+
+                vq_book.add_vectors(
+                    bs,
+                    &mut self.type2_buf[part_start(part as usize)..][..part_size],
+                )?;
+            }
         }
 
         Ok(())

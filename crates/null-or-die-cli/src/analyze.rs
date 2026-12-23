@@ -2,13 +2,13 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use null_or_die_rssp::sync_options;
+use null_or_die_rssp::{earlier_chart_with_same_beats, sync_options};
 use rssp::analyze;
 
 use crate::audio::{OggDecode, decode_ogg_mono_like_python};
 use crate::bias::{
-    BiasCfg, BiasRuntime, BiasTrace, BiasTraceCfg, estimate_bias_reuse,
-    estimate_bias_reuse_with_plot, estimate_bias_reuse_with_trace,
+    BiasCfg, BiasEstimate, BiasRuntime, BiasTrace, BiasTraceCfg, GraphOrientation,
+    estimate_bias_reuse, estimate_bias_reuse_with_plot, estimate_bias_reuse_with_trace,
 };
 use crate::cli::AnalyzeCmd;
 use crate::compat::guess_paradigm;
@@ -17,7 +17,7 @@ use crate::fs_scan::{discover_simfiles, md5_hex, rel_path};
 use crate::model::{
     AnalyzeParams, AnalyzeReport, BiasKernel, ChartScan, KernelTarget, SimfileScan,
 };
-use crate::plot::write_nine_or_null_plots;
+use crate::plot::{PlotImages, encode_plots, write_nine_or_null_plots};
 
 pub fn run(args: &AnalyzeCmd) -> Result<AnalyzeReport, String> {
     let report_path = resolve_report_path(&args.root_path, args.report_path.as_deref())?;
@@ -26,6 +26,8 @@ pub fn run(args: &AnalyzeCmd) -> Result<AnalyzeReport, String> {
     let params = build_params(args, &report_path)?;
     let bias_cfg = bias_cfg_from_params(&params);
     let trace_ctl = TraceCtl::from_env();
+    // The FFT plan and the buffers stay for all songs.
+    let mut bias_rt = BiasRuntime::default();
     let simfiles = discover_simfiles(&args.root_path)?;
     let scanned = simfiles
         .iter()
@@ -38,6 +40,7 @@ pub fn run(args: &AnalyzeCmd) -> Result<AnalyzeReport, String> {
                 &params,
                 &bias_cfg,
                 &trace_ctl,
+                &mut bias_rt,
             )
         })
         .collect::<Vec<_>>();
@@ -186,6 +189,7 @@ fn scan_one(
     params: &AnalyzeParams,
     bias_cfg: &BiasCfg,
     trace_ctl: &TraceCtl,
+    bias_rt: &mut BiasRuntime,
 ) -> SimfileScan {
     let rel = rel_path(root, path);
     let bytes = match fs::read(path) {
@@ -211,6 +215,7 @@ fn scan_one(
                 params,
                 bias_cfg,
                 trace_ctl,
+                bias_rt,
             );
             SimfileScan {
                 simfile_path: path.display().to_string(),
@@ -324,7 +329,8 @@ fn assign_chart_music(charts: &mut [ChartScan], tags: &[String]) {
     }
 }
 
-struct AudioCacheEntry {
+struct AudioCacheEntry<'t> {
+    tag: &'t str,
     path: PathBuf,
     decode: Result<OggDecode, String>,
 }
@@ -346,18 +352,26 @@ fn decode_song_audio(audio_path: &Path) -> Result<OggDecode, String> {
     decode_ogg_mono_like_python(audio_path)
 }
 
-fn decode_song_audio_cached<'a>(
+fn decode_song_audio_cached<'a, 't>(
     simfile_path: &Path,
-    music_tag: &str,
-    cache: &'a mut Vec<AudioCacheEntry>,
+    music_tag: &'t str,
+    cache: &'a mut Vec<AudioCacheEntry<'t>>,
 ) -> Result<&'a OggDecode, String> {
-    let path = resolve_song_audio_path(simfile_path, music_tag)?;
-    let index = if let Some(index) = cache.iter().position(|entry| entry.path == path) {
+    let same_tag = cache.iter().position(|entry| entry.tag == music_tag);
+    let index = if let Some(index) = same_tag {
         index
     } else {
-        let decode = decode_song_audio(&path);
-        cache.push(AudioCacheEntry { path, decode });
-        cache.len() - 1
+        let path = resolve_song_audio_path(simfile_path, music_tag)?;
+        if let Some(index) = cache.iter().position(|entry| entry.path == path) {
+            index
+        } else {
+            cache.push(AudioCacheEntry {
+                tag: music_tag,
+                decode: decode_song_audio(&path),
+                path,
+            });
+            cache.len() - 1
+        }
     };
     match &cache[index].decode {
         Ok(decode) => Ok(decode),
@@ -377,40 +391,55 @@ fn apply_bias_estimates(
     params: &AnalyzeParams,
     bias_cfg: &BiasCfg,
     trace_ctl: &TraceCtl,
+    bias_rt: &mut BiasRuntime,
 ) {
     let mut cache = Vec::with_capacity(chart_music.len());
-    let mut bias_rt = BiasRuntime::default();
+    // Charts with the same beats share an estimate and the images of its plots,
+    // by the index of the first one. Images are only kept for the last chart.
+    let mut estimates = vec![None; summary_charts.len()];
+    let mut plotted = None;
     for (i, chart) in summary_charts.iter().enumerate() {
         let scan = &mut chart_scans[i];
         let music_tag = chart_music.get(i).map_or("", String::as_str);
+        let shared = earlier_chart_with_same_beats(summary_charts, i)
+            .filter(|&first| chart_music.get(first) == chart_music.get(i))
+            .unwrap_or(i);
         match decode_song_audio_cached(simfile_path, music_tag, &mut cache) {
             Ok(audio) => {
                 if plot_enabled {
-                    match estimate_bias_reuse_with_plot(
-                        &audio.mono,
-                        audio.sample_rate_hz,
-                        chart,
-                        bias_cfg,
-                        &mut bias_rt,
-                    ) {
-                        Ok(est_plot) => {
-                            write_bias(
-                                scan,
-                                est_plot.estimate.bias_ms,
-                                est_plot.estimate.confidence,
-                                est_plot.estimate.conv_quint,
-                                est_plot.estimate.conv_stdev,
-                                params,
+                    let (_, result) = match plotted.take() {
+                        Some((first, result)) if first == shared => {
+                            plotted.insert((shared, result))
+                        }
+                        _ => {
+                            let result = estimate_bias_reuse_with_plot(
+                                &audio.mono,
+                                audio.sample_rate_hz,
+                                chart,
+                                bias_cfg,
+                                bias_rt,
                             );
+                            let result = result.map(|v| {
+                                (
+                                    v.estimate,
+                                    encode_plots(&v.plot, GraphOrientation::Vertical),
+                                )
+                            });
+                            plotted.insert((shared, result))
+                        }
+                    };
+                    match result {
+                        Ok((est, images)) => {
+                            write_bias(scan, est, params);
                             if let Err(err) = write_chart_plots(
                                 report_path,
                                 song_title,
                                 song_subtitle,
                                 chart,
                                 i,
-                                est_plot.estimate.bias_ms,
+                                est.bias_ms,
                                 params,
-                                &est_plot.plot,
+                                images,
                             ) {
                                 scan.description =
                                     append_error(&scan.description, &format!("plot_error: {err}"));
@@ -425,11 +454,11 @@ fn apply_bias_estimates(
                                     audio,
                                     bias_cfg,
                                     trace_ctl,
-                                    &mut bias_rt,
+                                    bias_rt,
                                 );
                             }
                         }
-                        Err(err) => write_bias_error(scan, &err),
+                        Err(err) => write_bias_error(scan, err),
                     }
                 } else if trace_ctl.matches(simfile_path, chart, i) {
                     match estimate_bias_reuse_with_trace(
@@ -437,20 +466,13 @@ fn apply_bias_estimates(
                         audio.sample_rate_hz,
                         chart,
                         bias_cfg,
-                        &mut bias_rt,
+                        bias_rt,
                         BiasTraceCfg {
                             keep: trace_ctl.keep,
                         },
                     ) {
                         Ok((est, trace)) => {
-                            write_bias(
-                                scan,
-                                est.bias_ms,
-                                est.confidence,
-                                est.conv_quint,
-                                est.conv_stdev,
-                                params,
-                            );
+                            write_bias(scan, &est, params);
                             let _ = dump_trace(
                                 simfile_path,
                                 chart,
@@ -465,22 +487,18 @@ fn apply_bias_estimates(
                         Err(err) => write_bias_error(scan, &err),
                     }
                 } else {
-                    match estimate_bias_reuse(
-                        &audio.mono,
-                        audio.sample_rate_hz,
-                        chart,
-                        bias_cfg,
-                        &mut bias_rt,
-                    ) {
-                        Ok(est) => write_bias(
-                            scan,
-                            est.bias_ms,
-                            est.confidence,
-                            est.conv_quint,
-                            est.conv_stdev,
-                            params,
-                        ),
-                        Err(err) => write_bias_error(scan, &err),
+                    let result = estimates[shared].get_or_insert_with(|| {
+                        estimate_bias_reuse(
+                            &audio.mono,
+                            audio.sample_rate_hz,
+                            chart,
+                            bias_cfg,
+                            bias_rt,
+                        )
+                    });
+                    match result {
+                        Ok(est) => write_bias(scan, est, params),
+                        Err(err) => write_bias_error(scan, err),
                     }
                 }
             }
@@ -535,7 +553,7 @@ fn write_chart_plots(
     chart_index: usize,
     bias_ms: f64,
     params: &AnalyzeParams,
-    plot_data: &crate::bias::BiasPlotData,
+    images: &Result<PlotImages, String>,
 ) -> Result<(), String> {
     let guess = guess_paradigm(
         bias_ms,
@@ -555,7 +573,7 @@ fn write_chart_plots(
     if stem.is_empty() {
         stem = format!("chart-{chart_index}");
     }
-    write_nine_or_null_plots(report_path, &stem, plot_data)
+    write_nine_or_null_plots(report_path, &stem, images.as_ref()?)
 }
 
 fn full_title(title: &str, subtitle: &str) -> String {
@@ -593,20 +611,13 @@ fn slugify_ascii(raw: &str) -> String {
     out.trim_matches(['-', '_']).to_string()
 }
 
-fn write_bias(
-    scan: &mut ChartScan,
-    bias_ms: f64,
-    confidence: f64,
-    conv_quint: f64,
-    conv_stdev: f64,
-    params: &AnalyzeParams,
-) {
+fn write_bias(scan: &mut ChartScan, est: &BiasEstimate, params: &AnalyzeParams) {
     scan.status = "computed".to_string();
-    scan.bias_ms = Some(bias_ms);
-    scan.confidence = Some(confidence);
-    scan.conv_quint = Some(conv_quint);
-    scan.conv_stdev = Some(conv_stdev);
-    scan.paradigm = Some(resolve_paradigm(bias_ms, confidence, params));
+    scan.bias_ms = Some(est.bias_ms);
+    scan.confidence = Some(est.confidence);
+    scan.conv_quint = Some(est.conv_quint);
+    scan.conv_stdev = Some(est.conv_stdev);
+    scan.paradigm = Some(resolve_paradigm(est.bias_ms, est.confidence, params));
 }
 
 fn resolve_paradigm(bias_ms: f64, confidence: f64, params: &AnalyzeParams) -> String {
